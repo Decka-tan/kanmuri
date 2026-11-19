@@ -31,7 +31,8 @@ struct Shared {
 
 impl Platform for SnapPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        // The frame bench draws only what changed, as the live window does.
+        let w = MinimalSoftwareWindow::new(if bench_requested().is_some() { RepaintBufferType::ReusedBuffer } else { RepaintBufferType::NewBuffer });
         w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale() });
         PLATFORM.with(|p| {
             if let Some(p) = p.borrow().as_ref() {
@@ -106,4 +107,75 @@ pub fn write(index: usize, size: (f32, f32), path: &str) -> Result<(), Box<dyn s
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header()?.write_image_data(&rgb)?;
     Ok(())
+}
+
+/// KANMURI_FRAMEBENCH=<report.txt>: instead of a picture, steps the island
+/// through its animations one 60 Hz frame at a time and times how long each
+/// frame takes to draw (partial rendering, as live), to find the frames a slow
+/// or busy PC would drop.
+pub fn bench_requested() -> Option<String> {
+    std::env::var("KANMURI_FRAMEBENCH").ok().filter(|s| !s.is_empty())
+}
+
+thread_local! {
+    static BENCH_BUF: RefCell<Vec<PremultipliedRgbaColor>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `ms` of frames on window 0 at `size` and returns each frame's draw
+/// time in microseconds (0 when nothing changed and nothing was drawn).
+pub fn bench(size: (f32, f32), ms: u64) -> Vec<u64> {
+    let Some(window) = PLATFORM.with(|p| p.borrow().as_ref().and_then(|p| p.windows.borrow().first().cloned())) else { return Vec::new() };
+    let (w, h) = ((size.0 * scale()).round() as u32, (size.1 * scale()).round() as u32);
+    if window.size() != slint::PhysicalSize::new(w, h) {
+        window.set_size(slint::PhysicalSize::new(w, h));
+    }
+    BENCH_BUF.with(|b| {
+        let mut buf = b.borrow_mut();
+        buf.resize((w * h) as usize, PremultipliedRgbaColor::default());
+        let mut out = Vec::new();
+        let frame = 1000.0 / 60.0;
+        let mut t = 0.0;
+        while t < ms as f64 {
+            let before = PLATFORM.with(|p| p.borrow().as_ref().map(|p| p.now.get())).unwrap_or_default();
+            PLATFORM.with(|p| {
+                if let Some(p) = p.borrow().as_ref() {
+                    p.now.set(Duration::from_secs_f64((t + frame) / 1000.0).max(before));
+                }
+            });
+            slint::platform::update_timers_and_animations();
+            // As a live event loop does: a running animation asks for the next frame.
+            if window.has_active_animations() {
+                window.request_redraw();
+            }
+            let start = std::time::Instant::now();
+            let drew = window.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, w as usize);
+            });
+            out.push(if drew { start.elapsed().as_micros().max(1) as u64 } else { 0 });
+            t += frame;
+        }
+        out
+    })
+}
+
+/// One line of the report: frames drawn, median, 95th percentile, worst,
+/// and how many would miss 60 Hz (16.7 ms) on this PC, and on a PC 3x slower.
+pub fn bench_line(label: &str, us: &[u64]) -> String {
+    let mut drawn: Vec<u64> = us.iter().copied().filter(|v| *v > 0).collect();
+    drawn.sort_unstable();
+    if drawn.is_empty() {
+        return format!("{label:<34} no frames drawn");
+    }
+    let pct = |p: f64| drawn[((drawn.len() as f64 - 1.0) * p).round() as usize] as f64 / 1000.0;
+    let miss = |k: f64| drawn.iter().filter(|v| **v as f64 * k > 16_667.0).count();
+    format!(
+        "{label:<34} frames {:>3}/{:<3} median {:>5.1} ms  p95 {:>5.1} ms  worst {:>5.1} ms  over 16.7 ms: {} here, {} at 3x slower",
+        drawn.len(),
+        us.len(),
+        pct(0.5),
+        pct(0.95),
+        pct(1.0),
+        miss(1.0),
+        miss(3.0)
+    )
 }

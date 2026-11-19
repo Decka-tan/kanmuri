@@ -80,6 +80,9 @@ impl CustomApplicationHandler for DropWatch {
         event: &winit::event::WindowEvent,
     ) -> EventResult {
         use winit::event::WindowEvent;
+        if crate::framelog::active() && matches!(event, WindowEvent::RedrawRequested) && _winit_window.is_some_and(|w| w.title() == "Kanmuri") {
+            crate::framelog::frame_begins();
+        }
         let drop = match event {
             WindowEvent::HoveredFile(_) => Drop::Hover,
             WindowEvent::HoveredFileCancelled => Drop::Cancel,
@@ -88,6 +91,11 @@ impl CustomApplicationHandler for DropWatch {
         };
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(drop);
         (self.notify)();
+        EventResult::Propagate
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) -> EventResult {
+        crate::framelog::idle();
         EventResult::Propagate
     }
 }

@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod framelog;
 mod prayer;
 mod day;
 mod watch;
@@ -110,7 +111,6 @@ const ASK_ROWS_MAX: usize = 3;
 /// Accounts: one column per app, its title and its chips stacked.
 const ACCOUNT_PAD: f32 = 8.0;
 /// On a Claude Desktop chip after the first click: the switch restarts Claude.
-const CONFIRM_DESKTOP: &str = "Click again to restart Claude";
 const ACCOUNT_TITLE_H: f32 = 20.0;
 const ACCOUNT_CHIP_H: f32 = 34.0;
 const ACCOUNT_SPACING: f32 = 8.0;
@@ -749,6 +749,10 @@ fn is_fullscreen(hwnd: windows::Win32::Foundation::HWND) -> bool {
 /// and every 2 s only while something is pending or a fullscreen window is
 /// remembered. Nothing runs while it is off.
 fn auto_screen_check() {
+    framelog::time("auto_screen_check", || auto_screen_check_now())
+}
+
+fn auto_screen_check_now() {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let Some(ui) = ISLAND.with(|i| i.borrow().as_ref().and_then(|w| w.upgrade())) else { return };
     let mode = AUTO_MODE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -899,6 +903,10 @@ static ISLAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 /// go above it when they come forward, and now and then even ordinary
 /// windows ended up over it.
 fn keep_on_top() {
+    framelog::time("keep_on_top", || keep_on_top_now())
+}
+
+fn keep_on_top_now() {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE};
     let h = ISLAND_HWND.load(std::sync::atomic::Ordering::Relaxed);
     if h == 0 {
@@ -955,6 +963,10 @@ fn island_hwnd(ui: &Island) -> Option<windows::Win32::Foundation::HWND> {
 /// lyric, the mascot) otherwise stayed off screen until its size changed: the
 /// software renderer did not count the new text as changed there.
 fn show_changes(ui: &Island) {
+    framelog::time("show_changes", || show_changes_now(ui))
+}
+
+fn show_changes_now(ui: &Island) {
     ui.set_repaint(!ui.get_repaint());
 }
 
@@ -1381,6 +1393,10 @@ fn accounts_opened(ui: &Island) {
 }
 
 fn refresh(ui: &Island) {
+    framelog::time("refresh", || refresh_now(ui))
+}
+
+fn refresh_now(ui: &Island) {
     with_state(|state| {
         let now = now_ms(state.started);
         daily_tick(state, now);
@@ -3898,7 +3914,7 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
                 warning: m.warning.as_str().into(),
                 active: m.active,
                 is_default: m.is_default,
-                can_sign_in: m.service != "desktop",
+                can_sign_in: m.service != "desktop" && m.service != "chrome",
             })
             .collect();
         ModelRc::new(VecModel::from(v))
@@ -3906,6 +3922,7 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
     win.set_accounts_desktop(rows("desktop"));
     win.set_accounts_claude(rows("claude"));
     win.set_accounts_codex(rows("codex"));
+    win.set_accounts_chrome(rows("chrome"));
     win.set_account_note(note.into());
     fill_setup(win);
 }
@@ -4121,7 +4138,7 @@ fn open_settings(ui: &Island) {
             "terminal" => accounts::terminal(&id, None, None),
             "reveal" => accounts::reveal(&id),
             // `id` is the service here; Claude Code / Codex sign the new one in at once.
-            "add" => accounts::add(&id, &value).and_then(|new_id| if id == "desktop" { Ok(()) } else { accounts::sign_in(&new_id) }),
+            "add" => accounts::add(&id, &value).and_then(|new_id| if id == "desktop" || id == "chrome" { Ok(()) } else { accounts::sign_in(&new_id) }),
             _ => Ok(()),
         };
         if let Err(e) = &done {
@@ -4478,6 +4495,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         })
         .select()?;
+        // The UI thread draws the springs: on a busy PC (every core taken by
+        // a build, a game, a browser) it lost the CPU mid-animation and
+        // frames came late. Highest within the normal class, not realtime:
+        // it sleeps between frames, so it costs nothing while the island rests.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
     }
 
     let ui = Island::new()?;
@@ -4772,16 +4797,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if busy {
             return;
         }
-        // Claude Desktop restarts on a switch: the first click only asks.
-        let asked = with_state(|state| state.account_hint.0 == id && state.account_hint.1 == CONFIRM_DESKTOP).unwrap_or(false);
-        if accounts::needs_confirm(&id) && !asked {
-            with_state(|state| state.account_hint = (id.clone(), CONFIRM_DESKTOP.to_string()));
+        // Claude Desktop and Chrome restart on a switch: the first click only asks.
+        let confirm = accounts::needs_confirm(&id);
+        let asked = with_state(|state| state.account_hint.0 == id && confirm.is_some_and(|c| state.account_hint.1 == c)).unwrap_or(false);
+        if let Some(line) = confirm.filter(|_| !asked) {
+            with_state(|state| state.account_hint = (id.clone(), line.to_string()));
             refresh(&ui);
             let weak = ui.as_weak();
             Timer::single_shot(std::time::Duration::from_secs(5), move || {
                 let Some(ui) = weak.upgrade() else { return };
                 with_state(|state| {
-                    if state.account_hint.1 == CONFIRM_DESKTOP {
+                    if state.account_hint.1 == line {
                         state.account_hint = (String::new(), String::new());
                     }
                 });
@@ -5167,12 +5193,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .unwrap_or(false);
         if changed {
-            // Not from inside Slint's own property evaluation: on the next turn.
+            // The cover grows and shrinks with the island's spring, so this
+            // fires every frame of an open or close: refresh once it has
+            // settled, not per frame (a full refresh each frame was what made
+            // the springs stutter on a slow or busy PC). Not from inside
+            // Slint's own property evaluation either way.
+            thread_local! {
+                static SETTLE: Timer = Timer::default();
+            }
             let weak = ui.as_weak();
-            Timer::single_shot(std::time::Duration::ZERO, move || {
-                if let Some(ui) = weak.upgrade() {
-                    refresh(&ui);
-                }
+            SETTLE.with(|t| {
+                t.start(TimerMode::SingleShot, std::time::Duration::from_millis(120), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        refresh(&ui);
+                    }
+                })
             });
         }
     });
@@ -5488,6 +5523,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         snapshot::advance(1500);
         refresh(&ui);
         snapshot::advance(1500);
+        if let Some(report) = snapshot::bench_requested() {
+            return frame_bench(&ui, &report);
+        }
         if std::env::var_os("KANMURI_SETTINGS").is_some() {
             open_settings(&ui);
             if let Some(page) = std::env::var("KANMURI_SETTINGS").ok().filter(|p| p.len() > 1) {
@@ -5513,6 +5551,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshot::write(0, WINDOW, &path)?;
         }
         return Ok(());
+    }
+
+    if let Some(report) = framelog::requested() {
+        frame_test(&ui, report);
     }
 
     let tray = Tray::new()?;
@@ -5673,4 +5715,96 @@ mod prayer_tests {
         p.at_time = false;
         assert!(prayer_events(&day, &p).is_empty());
     }
+}
+
+/// KANMURI_FRAMEBENCH: steps the island through what it animates (opening,
+/// each tab, closing, the capsule while a song plays) a 60 Hz frame at a time
+/// and writes how long each frame took to draw.
+fn frame_bench(ui: &Island, report: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut lines = vec![format!("window {}x{} logical at scale {}", WINDOW.0, WINDOW.1, snapshot::scale())];
+    let run = |label: &str, ms: u64| snapshot::bench_line(label, &snapshot::bench(WINDOW, ms));
+    let refresh_ms = |label: &str| {
+        let t = std::time::Instant::now();
+        refresh(ui);
+        format!("{label:<34} refresh() on the UI thread: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0)
+    };
+    let set_mode = |m: Mode| {
+        with_state(|s| {
+            s.mode = m;
+            s.hide_at = None;
+            s.pinned = m == Mode::Expanded;
+        });
+        refresh_ms(&format!("{m:?}"))
+    };
+    lines.push(run("compact, settled (2 s)", 2000));
+    let r = set_mode(Mode::Expanded);
+    lines.push(r);
+    lines.push(run("open (1 s)", 1000));
+    lines.push(run("open, settled (2 s)", 2000));
+    let tabs: Vec<String> = { use slint::Model; ui.get_tabs().iter().map(|t| t.id.to_string()).collect() };
+    for t in tabs.iter().chain(tabs.first()) {
+        with_state(|s| s.active_tab = t.clone());
+        let r = refresh_ms(&format!("tab {t}"));
+        lines.push(r);
+        lines.push(run(&format!("tab -> {t} (1 s)"), 1000));
+    }
+    let r = set_mode(Mode::Compact);
+    lines.push(r);
+    lines.push(run("close (1 s)", 1000));
+    lines.push(run("compact, settled (2 s)", 2000));
+    let r = set_mode(Mode::Hidden);
+    lines.push(r);
+    lines.push(run("hide (1 s)", 1000));
+    let r = set_mode(Mode::Compact);
+    lines.push(r);
+    lines.push(run("show from hidden (1 s)", 1000));
+    std::fs::write(report, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// KANMURI_FRAMELOG: the island opens, walks its tabs and closes by itself,
+/// three times, while framelog times every frame; then the report, and quit.
+fn frame_test(ui: &Island, report: String) {
+    framelog::start();
+    let tabs: Vec<String> = { use slint::Model; ui.get_tabs().iter().map(|t| t.id.to_string()).collect() };
+    // (phase, mode, tab, how long)
+    let mut steps: Vec<(String, Option<Mode>, Option<String>, u64)> = vec![("idle".into(), None, None, 3000)];
+    for _ in 0..3 {
+        steps.push(("open".into(), Some(Mode::Expanded), None, 1200));
+        for t in &tabs {
+            steps.push((format!("tab {t}"), None, Some(t.clone()), 1000));
+        }
+        steps.push(("close".into(), Some(Mode::Compact), None, 1200));
+        steps.push(("compact".into(), None, None, 1500));
+    }
+    let weak = ui.as_weak();
+    let at = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let timer = std::rc::Rc::new(Timer::default());
+    let keep = timer.clone();
+    fn go(weak: slint::Weak<Island>, steps: std::rc::Rc<Vec<(String, Option<Mode>, Option<String>, u64)>>, at: std::rc::Rc<std::cell::Cell<usize>>, timer: std::rc::Rc<Timer>, report: std::rc::Rc<String>) {
+        let Some(ui) = weak.upgrade() else { return };
+        let i = at.get();
+        let Some((phase, mode, tab, ms)) = steps.get(i).cloned() else {
+            framelog::report(&report, &format!("live island, scale {}, {} steps", ui.window().scale_factor(), steps.len()));
+            let _ = slint::quit_event_loop();
+            return;
+        };
+        framelog::phase(&phase);
+        with_state(|s| {
+            if let Some(m) = mode {
+                s.mode = m;
+                s.pinned = m == Mode::Expanded;
+                s.hide_at = None;
+            }
+            if let Some(t) = tab {
+                s.active_tab = t;
+            }
+        });
+        refresh(&ui);
+        at.set(i + 1);
+        let t2 = timer.clone();
+        timer.start(TimerMode::SingleShot, std::time::Duration::from_millis(ms), move || go(weak.clone(), steps.clone(), at.clone(), t2.clone(), report.clone()));
+    }
+    go(weak, std::rc::Rc::new(steps), at, keep, std::rc::Rc::new(report));
+    std::mem::forget(timer);
 }

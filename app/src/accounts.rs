@@ -12,6 +12,11 @@
 //    config.json). Switching closes Claude, saves those files into the current
 //    account's folder, puts the chosen account's back and opens Claude again.
 //    "Local State" (the key that unlocks them on this Windows account) stays.
+//  - Claude in Chrome: the extension keeps its login in its own storage in the
+//    Chrome profile (Local Extension Settings\<extension id>). Switching closes
+//    Chrome, saves that folder into the current account's, puts the chosen
+//    account's back (none yet: signed out, sign in once) and opens Chrome again
+//    on that profile, its tabs restored. Chrome's cookies are never touched.
 // Nothing is sent anywhere; tokens are never read out of their files.
 
 use serde_json::Value;
@@ -29,7 +34,7 @@ pub struct Account {
 }
 
 /// The services shown, in order, with their titles.
-pub const SERVICES: [(&str, &str); 3] = [("desktop", "Claude Desktop"), ("claude", "Claude Code"), ("codex", "Codex")];
+pub const SERVICES: [(&str, &str); 4] = [("desktop", "Claude Desktop"), ("claude", "Claude Code"), ("codex", "Codex"), ("chrome", "Claude in Chrome")];
 
 fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
@@ -90,8 +95,14 @@ pub fn parse(bytes: &[u8]) -> Vec<Account> {
 }
 
 /// A Claude Desktop switch restarts Claude: the island asks for a second click first.
-pub fn needs_confirm(id: &str) -> bool {
-    load().iter().any(|a| a.id == id && a.service == "desktop" && !a.active)
+/// Switching restarts an app (Claude Desktop, Chrome): the first click asks.
+/// The line to ask with, or None.
+pub fn needs_confirm(id: &str) -> Option<&'static str> {
+    match load().iter().find(|a| a.id == id && !a.active)?.service.as_str() {
+        "desktop" => Some("Click again to restart Claude"),
+        "chrome" => Some("Click again to restart Chrome"),
+        _ => None,
+    }
 }
 
 // ── Managing the accounts (Settings > Accounts) ─────────────────────────────
@@ -194,6 +205,16 @@ pub fn managed() -> Vec<Managed> {
                 Some(e) => (e.clone(), Some(e)),
                 None => ("Not signed in".to_string(), None),
             },
+            "chrome" => {
+                let profile = a.get("chromeProfile").and_then(|x| x.as_str()).unwrap_or("");
+                let has = if is_active { chrome::live_dir(profile).is_some_and(|d| d.is_dir()) } else { chrome::slot_has_login(&dir) };
+                let line = match (is_active, has) {
+                    (true, _) => format!("In Chrome now ({})", chrome::profile_name(profile)),
+                    (false, true) => "Saved login".to_string(),
+                    (false, false) => "Sign in after switching".to_string(),
+                };
+                (line, None)
+            }
             _ => {
                 let cfg = if is_active { desktop::support().join("config.json") } else { dir.join("config.json") };
                 let uuid = desktop::account_uuid(&cfg);
@@ -282,7 +303,7 @@ pub fn add(service: &str, name: &str) -> Result<String, String> {
     let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
     let slug = if slug.is_empty() { "account".to_string() } else { slug };
     let mut new_id = String::new();
-    edit_state(|list, _| {
+    edit_state(|list, active| {
         let taken = |id: &str| list.iter().any(|a| a.get("id").and_then(|x| x.as_str()) == Some(id));
         let mut id = format!("{service}-{slug}");
         let mut n = 2;
@@ -292,7 +313,22 @@ pub fn add(service: &str, name: &str) -> Result<String, String> {
         }
         let dir = root().join(service).join(&id);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        list.push(serde_json::json!({ "id": id, "service": service, "name": name, "isDefault": false, "dir": dir.to_string_lossy() }));
+        let mut entry = serde_json::json!({ "id": id, "service": service, "name": name, "isDefault": false, "dir": dir.to_string_lossy() });
+        if service == "chrome" {
+            // The profile the extension is used in; the first slot is the
+            // login Chrome has now, so it becomes the active one.
+            let profile = list
+                .iter()
+                .find(|a| a.get("service").and_then(|x| x.as_str()) == Some("chrome"))
+                .and_then(|a| a.get("chromeProfile").and_then(|x| x.as_str()).map(str::to_string))
+                .or_else(chrome::extension_profile)
+                .ok_or("Claude in Chrome isn't installed in any Chrome profile")?;
+            entry["chromeProfile"] = Value::String(profile);
+            if !active.get("chrome").is_some_and(|x| x.is_string()) {
+                active.insert("chrome".into(), Value::String(id.clone()));
+            }
+        }
+        list.push(entry);
         new_id = id;
         Ok(())
     })?;
@@ -313,6 +349,9 @@ pub fn remove(id: &str) -> Result<(), String> {
         let service = a.get("service").and_then(|x| x.as_str()).unwrap_or("").to_string();
         if service == "desktop" && active.get("desktop").and_then(|x| x.as_str()) == Some(id) {
             return Err("switch Claude to another account first".into());
+        }
+        if service == "chrome" && active.get("chrome").and_then(|x| x.as_str()) == Some(id) {
+            return Err("switch Claude in Chrome to another account first".into());
         }
         gone = Some(account_dir(&a, id));
         list.remove(i);
@@ -344,6 +383,7 @@ pub fn sign_in(id: &str) -> Result<(), String> {
     let (var, run) = match service {
         "claude" => ("CLAUDE_CONFIG_DIR", "claude /login"),
         "codex" => ("CODEX_HOME", "codex login"),
+        "chrome" => return Err("Claude in Chrome signs in after switching to it".into()),
         _ => return Err("Claude Desktop signs in after switching to it".into()),
     };
     let name = a.get("name").and_then(|x| x.as_str()).unwrap_or(id).replace(['"', '&', '|', '<', '>', '^', '%'], " ");
@@ -425,6 +465,23 @@ pub fn switch(id: &str) -> Result<String, String> {
                 None if desktop::slot_has_login(&target_dir) || desktop::has_login(&sup) => format!("Claude is {name}"),
                 None => format!("Sign in to Claude as {name}"),
             })
+        }
+        "chrome" => {
+            let profile = acc.get("chromeProfile").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let live = chrome::live_dir(&profile).ok_or("Chrome's profile folder wasn't found")?;
+            let current_dir = current_id.as_deref().and_then(|cid| {
+                state.get("accounts")?.as_array()?.iter().find(|a| a.get("id").and_then(|x| x.as_str()) == Some(cid)).map(|c| account_dir(c, cid))
+            });
+            let target_dir = account_dir(&acc, id);
+            let exe = chrome::quit()?;
+            chrome::swap(current_dir.as_deref(), &target_dir, &live, &root())?;
+            set_active(&mut state, "chrome", id);
+            write_state(&path, &state)?;
+            let signed = chrome::slot_has_login(&target_dir);
+            if !chrome::launch(exe.as_deref(), &profile) {
+                return Ok(format!("Claude in Chrome is {name}: open Chrome"));
+            }
+            Ok(if signed { format!("Claude in Chrome is {name}") } else { format!("Sign in to Claude in Chrome as {name}") })
         }
         _ => Err(format!("can't switch {service}")),
     }
@@ -663,7 +720,7 @@ mod desktop {
     }
 
     /// Runs a PowerShell script without a window; its output, trimmed.
-    fn ps(script: &str) -> Option<String> {
+    pub(super) fn ps(script: &str) -> Option<String> {
         use std::os::windows::process::CommandExt;
         let wide: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let out = std::process::Command::new("powershell.exe")
@@ -736,6 +793,194 @@ for ($i = 0; $i -lt 40; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Desk).
         match ps("(Get-StartApps | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1).AppID").filter(|s| !s.is_empty()) {
             Some(id) => start_app(&id),
             None => false,
+        }
+    }
+}
+
+mod chrome {
+    use super::*;
+
+    /// Claude in Chrome's extension id (the Chrome Web Store one).
+    pub const EXTENSION: &str = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
+
+    fn user_data() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Google\\Chrome\\User Data")
+    }
+
+    fn local_state() -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(user_data().join("Local State")).ok()?).ok()
+    }
+
+    /// A profile folder's name as Chrome writes them ("Default", "Profile 8"):
+    /// nothing that could step out of User Data.
+    fn safe_profile(profile: &str) -> bool {
+        !profile.is_empty() && profile.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')
+    }
+
+    /// The extension's storage in `profile`, where it keeps its login.
+    pub fn live_dir(profile: &str) -> Option<PathBuf> {
+        safe_profile(profile).then(|| user_data().join(profile).join("Local Extension Settings").join(EXTENSION))
+    }
+
+    /// The name Chrome shows for a profile ("Daffa"), else its folder's.
+    pub fn profile_name(profile: &str) -> String {
+        local_state()
+            .and_then(|s| s.get("profile")?.get("info_cache")?.get(profile)?.get("name")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| profile.to_string())
+    }
+
+    /// The profile Claude in Chrome is used in: of those that have it, the
+    /// one Chrome used last, else the one whose extension storage changed last.
+    pub fn extension_profile() -> Option<String> {
+        let state = local_state()?;
+        let cache = state.get("profile")?.get("info_cache")?.as_object()?;
+        let with: Vec<&String> = cache.keys().filter(|p| live_dir(p).is_some_and(|d| d.is_dir())).collect();
+        if let Some(last) = state.get("profile")?.get("last_used").and_then(|x| x.as_str()) {
+            if with.iter().any(|p| *p == last) {
+                return Some(last.to_string());
+            }
+        }
+        let changed = |p: &&String| live_dir(p).and_then(|d| std::fs::metadata(d).ok()?.modified().ok());
+        with.into_iter().max_by_key(changed).cloned()
+    }
+
+    /// A slot holds a saved login once a switch away from it has filed one.
+    pub fn slot_has_login(dir: &Path) -> bool {
+        dir.join("storage").is_dir()
+    }
+
+    fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+        for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?.flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if src.is_dir() {
+                copy_dir(&src, &dst)?;
+            } else if e.file_name() != "LOCK" {
+                std::fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rm_dir(p: &Path) -> Result<(), String> {
+        match std::fs::remove_dir_all(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", p.display())),
+            _ => Ok(()),
+        }
+    }
+
+    /// With Chrome closed: files the login in Chrome now into `current`'s
+    /// folder and puts `target`'s in its place (none: signed out).
+    pub fn swap(current: Option<&Path>, target: &Path, live: &Path, base: &Path) -> Result<(), String> {
+        // One-time safety copy of what there was before any switch.
+        let backup = base.join("chrome").join("_original-backup").join("storage");
+        if !backup.exists() && live.is_dir() {
+            copy_dir(live, &backup)?;
+        }
+        if let Some(cur) = current {
+            let keep = cur.join("storage");
+            rm_dir(&keep)?;
+            if live.is_dir() {
+                copy_dir(live, &keep)?;
+            }
+        }
+        rm_dir(live)?;
+        let saved = target.join("storage");
+        if saved.is_dir() {
+            copy_dir(&saved, live)?;
+        }
+        Ok(())
+    }
+
+    // Chrome's own processes, by install folder (other Chromium apps are left alone).
+    const FILTER: &str = r"function Get-Chrome { Get-Process -Name chrome -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*\Google\Chrome\Application\chrome.exe' } }";
+
+    // Closes each Chrome window as its close button does (Chrome saves its
+    // session), then ends what is left (background apps).
+    const CLOSE: &str = r#"Add-Type -Namespace K -Name W -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+public delegate bool EnumProc(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc p, IntPtr l);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+'@
+$ids = @(Get-Chrome | ForEach-Object { [uint32]$_.Id })
+$cb = [K.W+EnumProc]{ param($h, $l)
+  $id = [uint32]0; [void][K.W]::GetWindowThreadProcessId($h, [ref]$id)
+  $c = New-Object System.Text.StringBuilder 64; [void][K.W]::GetClassName($h, $c, 64)
+  if ($ids -contains $id -and [K.W]::IsWindowVisible($h) -and $c.ToString() -eq 'Chrome_WidgetWin_1') { [void][K.W]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+  $true }
+[void][K.W]::EnumWindows($cb, [IntPtr]::Zero)"#;
+
+    /// Closes Chrome, its session saved. Returns chrome.exe's path.
+    pub fn quit() -> Result<Option<String>, String> {
+        let script = format!(
+            r"{FILTER}
+$p = @(Get-Chrome)
+if ($p.Count -eq 0) {{ 'exe:'; 'gone'; exit }}
+'exe:' + $p[0].Path
+{CLOSE}
+for ($i = 0; $i -lt 30; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
+Get-Chrome | Stop-Process -Force -ErrorAction SilentlyContinue
+for ($i = 0; $i -lt 20; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
+'still'"
+        );
+        let out = desktop::ps(&script).ok_or("couldn't run PowerShell")?;
+        let exe = out.lines().find_map(|l| l.strip_prefix("exe:")).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if out.lines().any(|l| l.trim() == "gone") {
+            Ok(exe)
+        } else {
+            Err("Chrome didn't close: close it and try again".into())
+        }
+    }
+
+    /// Opens Chrome on `profile` with its last session's tabs.
+    pub fn launch(last_exe: Option<&str>, profile: &str) -> bool {
+        let env = |v: &str| std::env::var_os(v).map(PathBuf::from);
+        let mut list: Vec<PathBuf> = last_exe.map(PathBuf::from).into_iter().collect();
+        for base in [env("ProgramFiles"), env("ProgramFiles(x86)"), env("LOCALAPPDATA")].into_iter().flatten() {
+            list.push(base.join("Google\\Chrome\\Application\\chrome.exe"));
+        }
+        let Some(exe) = list.into_iter().find(|p| p.exists()) else { return false };
+        std::process::Command::new(&exe).arg(format!("--profile-directory={profile}")).arg("--restore-last-session").spawn().is_ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn profile_names_cannot_leave_user_data() {
+            assert!(live_dir("Profile 8").is_some());
+            assert!(live_dir("Default").is_some());
+            assert!(live_dir("").is_none());
+            assert!(live_dir("..\\..\\x").is_none());
+            assert!(live_dir("Profile/8").is_none());
+        }
+
+        #[test]
+        fn swap_files_the_login_and_puts_the_other_back() {
+            let t = std::env::temp_dir().join(format!("kanmuri-chrome-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&t);
+            let (live, a, b, base) = (t.join("live"), t.join("a"), t.join("b"), t.join("base"));
+            std::fs::create_dir_all(&live).unwrap();
+            std::fs::write(live.join("000001.log"), "login A").unwrap();
+            std::fs::write(live.join("LOCK"), "").unwrap();
+            // A -> B (B never signed in): A filed, Chrome signed out.
+            swap(Some(&a), &b, &live, &base).unwrap();
+            assert_eq!(std::fs::read_to_string(a.join("storage").join("000001.log")).unwrap(), "login A");
+            assert!(!a.join("storage").join("LOCK").exists(), "Chrome's lock file is not copied");
+            assert!(!live.exists(), "signed out");
+            assert!(slot_has_login(&a) && !slot_has_login(&b));
+            // B signs in, then B -> A: B filed, A back.
+            std::fs::create_dir_all(&live).unwrap();
+            std::fs::write(live.join("000001.log"), "login B").unwrap();
+            swap(Some(&b), &a, &live, &base).unwrap();
+            assert_eq!(std::fs::read_to_string(live.join("000001.log")).unwrap(), "login A");
+            assert_eq!(std::fs::read_to_string(b.join("storage").join("000001.log")).unwrap(), "login B");
+            assert_eq!(std::fs::read_to_string(base.join("chrome").join("_original-backup").join("storage").join("000001.log")).unwrap(), "login A", "the first login is kept once");
+            let _ = std::fs::remove_dir_all(&t);
         }
     }
 }

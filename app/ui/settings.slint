@@ -1097,6 +1097,7 @@ export component SettingsWindow inherits Window {
     in property <[AccountSetting]> accounts-desktop;
     in property <[AccountSetting]> accounts-claude;
     in property <[AccountSetting]> accounts-codex;
+    in property <[AccountSetting]> accounts-chrome;
     in property <string> account-note;
     callback account-act(string, string, string);
     // Settings > Accounts > Send setup.
@@ -1773,6 +1774,13 @@ export component SettingsWindow inherits Window {
                     service: "codex";
                     rows: root.accounts-codex;
                     add-hint: "A terminal opens to sign it in.";
+                    act(a, id, v) => { root.account-act(a, id, v); }
+                }
+                if root.page == "accounts" : Heading { text: "CLAUDE IN CHROME"; }
+                if root.page == "accounts" : AccountsCard {
+                    service: "chrome";
+                    rows: root.accounts-chrome;
+                    add-hint: "The first one is the login in Chrome now. Switch to a new one on the island (Chrome restarts, tabs come back), then sign in to the extension once.";
                     act(a, id, v) => { root.account-act(a, id, v); }
                 }
             }
