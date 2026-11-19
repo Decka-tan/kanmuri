@@ -913,7 +913,9 @@ $cb = [K.W+EnumProc]{ param($h, $l)
   $true }
 [void][K.W]::EnumWindows($cb, [IntPtr]::Zero)"#;
 
-    /// Closes Chrome, its session saved. Returns chrome.exe's path.
+    /// Closes Chrome, its session saved. Returns chrome.exe's path. A Chrome
+    /// with many tabs took over 25 s to go (19 Nov 2026): up to 45 s politely,
+    /// then ended, for up to 30 s more.
     pub fn quit() -> Result<Option<String>, String> {
         let script = format!(
             r"{FILTER}
@@ -921,17 +923,18 @@ $p = @(Get-Chrome)
 if ($p.Count -eq 0) {{ 'exe:'; 'gone'; exit }}
 'exe:' + $p[0].Path
 {CLOSE}
-for ($i = 0; $i -lt 30; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
+for ($i = 0; $i -lt 90; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
 Get-Chrome | Stop-Process -Force -ErrorAction SilentlyContinue
-for ($i = 0; $i -lt 20; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
-'still'"
+for ($i = 0; $i -lt 60; $i++) {{ Start-Sleep -Milliseconds 500; Get-Chrome | Stop-Process -Force -ErrorAction SilentlyContinue; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
+'still:' + @(Get-Chrome).Count"
         );
         let out = desktop::ps(&script).ok_or("couldn't run PowerShell")?;
         let exe = out.lines().find_map(|l| l.strip_prefix("exe:")).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if out.lines().any(|l| l.trim() == "gone") {
             Ok(exe)
         } else {
-            Err("Chrome didn't close: close it and try again".into())
+            let left = out.lines().find_map(|l| l.strip_prefix("still:")).unwrap_or("?").trim().to_string();
+            Err(format!("Chrome didn't close ({left} left): close it and try again"))
         }
     }
 

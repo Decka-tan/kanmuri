@@ -4836,9 +4836,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         refresh(&ui);
         let weak = ui.as_weak();
         std::thread::spawn(move || {
+            let started = std::time::Instant::now();
             let result = accounts::switch(&id);
-            if let Err(e) = &result {
-                store::log(&format!("accounts: switch {id} failed: {e}"));
+            let took = started.elapsed().as_secs();
+            match &result {
+                Ok(m) => store::log(&format!("accounts: switch {id} ({took} s): {m}")),
+                Err(e) => store::log(&format!("accounts: switch {id} failed ({took} s): {e}")),
             }
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(ui) = weak.upgrade() else { return };
