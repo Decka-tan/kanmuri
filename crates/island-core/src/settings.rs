@@ -361,11 +361,14 @@ pub struct GeneralSettings {
     /// "" | "date" | "network" | "battery".
     pub idle_left: String,
     pub idle_right: String,
+    /// The Accounts tab's columns left off ("codex", "chrome", ...): Settings
+    /// still manages them, the island just doesn't show them.
+    pub accounts_hidden: Vec<String>,
 }
 
 impl Default for GeneralSettings {
     fn default() -> Self {
-        GeneralSettings { hide_after_s: 3, popups: true, screen: String::new(), auto_screen: "off".into(), idle_left: "date".into(), idle_right: "network".into() }
+        GeneralSettings { hide_after_s: 3, popups: true, screen: String::new(), auto_screen: "off".into(), idle_left: "date".into(), idle_right: "network".into(), accounts_hidden: Vec::new() }
     }
 }
 

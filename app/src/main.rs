@@ -1147,13 +1147,13 @@ fn morph_to(ui: &Island, state: &mut State, target: (f32, f32)) {
 /// Shows what the arbiter and the modules say, sizes the island, sets the one timer.
 /// The Accounts tab: the Claude Desktop, Claude Code and Codex accounts, one column per app.
 /// Returns the page's height: the tallest column (its title, its chips stacked).
-fn set_accounts(ui: &Island, pending: &str, hint: &(String, String)) -> f32 {
+fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[String]) -> f32 {
     ui.set_account_hint_id(hint.0.as_str().into());
     ui.set_account_hint(hint.1.as_str().into());
     let list = accounts::load();
     let mut groups: Vec<AccountGroup> = Vec::new();
     let mut tallest = 0.0f32;
-    for (service, title) in accounts::SERVICES.iter() {
+    for (service, title) in accounts::SERVICES.iter().filter(|(s, _)| !hidden.iter().any(|h| h == s)) {
         let mut h = ACCOUNT_TITLE_H;
         let rows: Vec<AccountRow> = list
             .iter()
@@ -1550,7 +1550,7 @@ fn refresh_now(ui: &Island) {
             accounts_opened(ui);
         }
         state.accounts_open = accounts_open;
-        let accounts_h = if state.active_tab == "accounts" { set_accounts(ui, &state.account_pending, &state.account_hint) } else { 0.0 };
+        let accounts_h = if state.active_tab == "accounts" { set_accounts(ui, &state.account_pending, &state.account_hint, &state.settings.general.accounts_hidden) } else { 0.0 };
         // Control: read again each time the page opens (and after each change).
         let control_open = state.mode == Mode::Expanded && state.active_tab == "control";
         if control_open && !state.control_open {
@@ -3273,6 +3273,13 @@ fn set_flag(s: &mut Settings, key: &str, on: bool) {
         "general.popups" => s.general.popups = on,
         "water.reminders" => s.water.reminders = on,
         "prayer.at_time" => s.prayer.at_time = on,
+        k if k.starts_with("accounts.show.") => {
+            let service = k["accounts.show.".len()..].to_string();
+            s.general.accounts_hidden.retain(|h| *h != service);
+            if !on {
+                s.general.accounts_hidden.push(service);
+            }
+        }
         "autostart" => {
             if let Err(err) = autostart::set(on) {
                 eprintln!("autostart: {err}");
@@ -3923,6 +3930,13 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
     win.set_accounts_claude(rows("claude"));
     win.set_accounts_codex(rows("codex"));
     win.set_accounts_chrome(rows("chrome"));
+    // Which columns the island's Accounts tab shows.
+    let hidden = with_state(|s| s.settings.general.accounts_hidden.clone()).unwrap_or_default();
+    let shown = |service: &str| !hidden.iter().any(|h| h == service);
+    win.set_show_desktop(shown("desktop"));
+    win.set_show_claude(shown("claude"));
+    win.set_show_codex(shown("codex"));
+    win.set_show_chrome(shown("chrome"));
     win.set_account_note(note.into());
     fill_setup(win);
 }
