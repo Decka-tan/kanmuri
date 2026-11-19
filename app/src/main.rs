@@ -5766,6 +5766,16 @@ fn frame_bench(ui: &Island, report: &str) -> Result<(), Box<dyn std::error::Erro
 /// three times, while framelog times every frame; then the report, and quit.
 fn frame_test(ui: &Island, report: String) {
     framelog::start();
+    // The music watcher reports a song a moment after start: read the tabs then.
+    let weak = ui.as_weak();
+    Timer::single_shot(std::time::Duration::from_millis(3000), move || {
+        if let Some(ui) = weak.upgrade() {
+            frame_test_run(&ui, report);
+        }
+    });
+}
+
+fn frame_test_run(ui: &Island, report: String) {
     let tabs: Vec<String> = { use slint::Model; ui.get_tabs().iter().map(|t| t.id.to_string()).collect() };
     // (phase, mode, tab, how long)
     let mut steps: Vec<(String, Option<Mode>, Option<String>, u64)> = vec![("idle".into(), None, None, 3000)];
