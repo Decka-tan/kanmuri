@@ -100,7 +100,9 @@ pub fn parse(bytes: &[u8]) -> Vec<Account> {
 pub fn needs_confirm(id: &str) -> Option<&'static str> {
     match load().iter().find(|a| a.id == id && !a.active)?.service.as_str() {
         "desktop" => Some("Click again to restart Claude"),
-        "chrome" => Some("Click again to restart Chrome"),
+        // Chrome starts the extension's native host itself, so a Claude
+        // session using Chrome can't be told from an idle one: say it here.
+        "chrome" => Some("Again: Chrome restarts, Claude sessions in it stop"),
         _ => None,
     }
 }
@@ -921,7 +923,6 @@ $cb = [K.W+EnumProc]{ param($h, $l)
             r"{FILTER}
 $p = @(Get-Chrome)
 if ($p.Count -eq 0) {{ 'exe:'; 'gone'; exit }}
-if (@(Get-Process -Name chrome-native-host -ErrorAction SilentlyContinue).Count -gt 0) {{ 'busy'; exit }}
 'exe:' + $p[0].Path
 {CLOSE}
 for ($i = 0; $i -lt 90; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Chrome).Count -eq 0) {{ Start-Sleep -Milliseconds 800; 'gone'; exit }} }}
@@ -930,11 +931,6 @@ for ($i = 0; $i -lt 60; $i++) {{ Start-Sleep -Milliseconds 500; Get-Chrome | Sto
 'still:' + @(Get-Chrome).Count"
         );
         let out = desktop::ps(&script).ok_or("couldn't run PowerShell")?;
-        // A Claude session is driving Chrome through the extension (its
-        // native host is connected): closing Chrome would cut it off mid-task.
-        if out.lines().any(|l| l.trim() == "busy") {
-            return Err("a Claude session is using Chrome: switch when it's done".into());
-        }
         let exe = out.lines().find_map(|l| l.strip_prefix("exe:")).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if out.lines().any(|l| l.trim() == "gone") {
             Ok(exe)
