@@ -3921,7 +3921,7 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
                 warning: m.warning.as_str().into(),
                 active: m.active,
                 is_default: m.is_default,
-                can_sign_in: m.service != "desktop" && m.service != "chrome",
+                can_sign_in: m.service != "desktop",
             })
             .collect();
         ModelRc::new(VecModel::from(v))
@@ -3929,14 +3929,12 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
     win.set_accounts_desktop(rows("desktop"));
     win.set_accounts_claude(rows("claude"));
     win.set_accounts_codex(rows("codex"));
-    win.set_accounts_chrome(rows("chrome"));
     // Which columns the island's Accounts tab shows.
     let hidden = with_state(|s| s.settings.general.accounts_hidden.clone()).unwrap_or_default();
     let shown = |service: &str| !hidden.iter().any(|h| h == service);
     win.set_show_desktop(shown("desktop"));
     win.set_show_claude(shown("claude"));
     win.set_show_codex(shown("codex"));
-    win.set_show_chrome(shown("chrome"));
     win.set_account_note(note.into());
     fill_setup(win);
 }
@@ -4152,7 +4150,7 @@ fn open_settings(ui: &Island) {
             "terminal" => accounts::terminal(&id, None, None),
             "reveal" => accounts::reveal(&id),
             // `id` is the service here; Claude Code / Codex sign the new one in at once.
-            "add" => accounts::add(&id, &value).and_then(|new_id| if id == "desktop" || id == "chrome" { Ok(()) } else { accounts::sign_in(&new_id) }),
+            "add" => accounts::add(&id, &value).and_then(|new_id| if id == "desktop" { Ok(()) } else { accounts::sign_in(&new_id) }),
             _ => Ok(()),
         };
         if let Err(e) = &done {
@@ -4288,6 +4286,30 @@ fn open_settings(ui: &Island) {
                     _ => "Pick an account to copy from.".to_string(),
                 };
                 store::log(&format!("chats: {from} -> {to}: {report}"));
+                // Claude Desktop lists its chats only when it starts: restart
+                // it so the copied ones show (off the UI thread, it takes seconds).
+                let desktop = matches!(accounts::chat_home(&to), Some(accounts::ChatHome::Desktop { .. }));
+                let copied_any = report.starts_with("Copied ") && !report.starts_with("Copied 0 ");
+                let report = if desktop && copied_any {
+                    let me = win.as_weak();
+                    std::thread::spawn(move || {
+                        let line = match accounts::restart_desktop() {
+                            Ok(true) => "Claude restarted: the copied chats are in its list.".to_string(),
+                            Ok(false) => "Open Claude: the copied chats are in its list.".to_string(),
+                            Err(e) => format!("Couldn't restart Claude ({e}): restart it to see them."),
+                        };
+                        store::log(&format!("chats: restart Claude Desktop: {line}"));
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_state(|s| s.chats_report = format!("{} {line}", s.chats_report));
+                            if let Some(w) = me.upgrade() {
+                                fill_chats(&w);
+                            }
+                        });
+                    });
+                    format!("{report} Restarting Claude…")
+                } else {
+                    report
+                };
                 with_state(|s| {
                     s.chats_report = report;
                     s.chats_picked.clear();
@@ -4811,7 +4833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if busy {
             return;
         }
-        // Claude Desktop and Chrome restart on a switch: the first click only asks.
+        // Claude Desktop restarts on a switch: the first click only asks.
         let confirm = accounts::needs_confirm(&id);
         let asked = with_state(|state| state.account_hint.0 == id && confirm.is_some_and(|c| state.account_hint.1 == c)).unwrap_or(false);
         if let Some(line) = confirm.filter(|_| !asked) {

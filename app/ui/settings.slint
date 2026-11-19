@@ -1097,12 +1097,10 @@ export component SettingsWindow inherits Window {
     in property <[AccountSetting]> accounts-desktop;
     in property <[AccountSetting]> accounts-claude;
     in property <[AccountSetting]> accounts-codex;
-    in property <[AccountSetting]> accounts-chrome;
     // The island's Accounts tab: which columns it shows.
     in-out property <bool> show-desktop: true;
     in-out property <bool> show-claude: true;
     in-out property <bool> show-codex: true;
-    in-out property <bool> show-chrome: true;
     in property <string> account-note;
     callback account-act(string, string, string);
     // Settings > Accounts > Send setup.
@@ -1234,7 +1232,7 @@ export component SettingsWindow inherits Window {
                                 : root.page == "focus" ? "Pomodoro rounds and breaks."
                                 : root.page == "prayer" ? "Today's prayer times (Kemenag), worked out on this PC."
                                 : root.page == "day" ? "How much of your day, week, month and year has gone."
-                                : root.page == "accounts" ? "The Claude Desktop, Claude Code, Codex and Claude in Chrome accounts the island switches between."
+                                : root.page == "accounts" ? "The Claude Desktop, Claude Code and Codex accounts the island switches between."
                                 : root.page == "system" ? "Small notices for what changes on this PC."
                                 : "Answer Claude Code's permission requests from the island.";
                             color: K.hint;
@@ -1730,8 +1728,7 @@ export component SettingsWindow inherits Window {
                 if root.page == "accounts" : Card {
                     SettingRow { title: "Claude Desktop"; hint: "A column on the island's Accounts tab."; Toggle { on: root.show-desktop; toggled(v) => { root.show-desktop = v; root.flag-changed("accounts.show.desktop", v); } } }
                     SettingRow { title: "Claude Code"; hint: "A column on the island's Accounts tab."; Toggle { on: root.show-claude; toggled(v) => { root.show-claude = v; root.flag-changed("accounts.show.claude", v); } } }
-                    SettingRow { title: "Codex"; hint: "A column on the island's Accounts tab."; Toggle { on: root.show-codex; toggled(v) => { root.show-codex = v; root.flag-changed("accounts.show.codex", v); } } }
-                    SettingRow { title: "Claude in Chrome"; hint: "A column on the island's Accounts tab."; last: true; Toggle { on: root.show-chrome; toggled(v) => { root.show-chrome = v; root.flag-changed("accounts.show.chrome", v); } } }
+                    SettingRow { title: "Codex"; hint: "A column on the island's Accounts tab."; last: true; Toggle { on: root.show-codex; toggled(v) => { root.show-codex = v; root.flag-changed("accounts.show.codex", v); } } }
                 }
                 if root.page == "accounts" : Heading { text: "CLAUDE DESKTOP"; }
                 if root.page == "accounts" : AccountsCard {
@@ -1786,13 +1783,6 @@ export component SettingsWindow inherits Window {
                     service: "codex";
                     rows: root.accounts-codex;
                     add-hint: "A terminal opens to sign it in.";
-                    act(a, id, v) => { root.account-act(a, id, v); }
-                }
-                if root.page == "accounts" : Heading { text: "CLAUDE IN CHROME"; }
-                if root.page == "accounts" : AccountsCard {
-                    service: "chrome";
-                    rows: root.accounts-chrome;
-                    add-hint: "The first one is the login in Chrome now. Switch to a new one on the island (Chrome restarts, tabs come back), then sign in to the extension once.";
                     act(a, id, v) => { root.account-act(a, id, v); }
                 }
             }
