@@ -306,8 +306,9 @@ struct State {
     data: store::Data,
     /// Claude Code permission requests waiting for a click: activity id → answer.
     pending: HashMap<String, island_webhook::Reply>,
-    /// AskUserQuestion's input per question activity, to answer it with the option clicked.
-    ask_inputs: HashMap<String, serde_json::Value>,
+    /// AskUserQuestion's hook payload per question activity and the options
+    /// clicked so far (one per question), to answer it once all are picked.
+    ask_inputs: HashMap<String, (serde_json::Value, Vec<usize>)>,
     ask_seq: u64,
     /// Apps' logos as images (by AUMID), made once on the UI thread from
     /// notif's pixels: refreshes reuse them.
@@ -603,14 +604,27 @@ fn ask_rows(arbiter: &Arbiter, logos: &mut HashMap<String, slint::Image>, scale:
 /// Answers a question (from the capsule or the Notifications page): the
 /// user's "allow" / "deny" goes back to Claude Code, and the question ends.
 fn answer(state: &mut State, id: &str, action: &str, now: u64) {
-    let input = state.ask_inputs.remove(id);
+    let mut ask = state.ask_inputs.remove(id);
+    // Several questions: the click answers this one and the card shows the
+    // next, the reply still waiting; the last click answers them all.
+    if let (Some((payload, picks)), Some(i)) = (ask.as_mut(), action.strip_prefix("answer:").and_then(|i| i.parse::<usize>().ok())) {
+        picks.push(i);
+        let total = payload.get("tool_input").map_or(0, claude::question_count);
+        if picks.len() < total && state.pending.contains_key(id) {
+            if let Some(card) = claude::question_card(payload, picks.len(), id) {
+                upsert_json(state, card, now);
+                state.ask_inputs.insert(id.to_string(), ask.take().unwrap());
+                return;
+            }
+        }
+    }
     if let Some(reply) = state.pending.remove(id) {
         // Only what the user clicked goes back: "allow", "deny", or a
-        // question's option as its answer ("input:" + the answered input).
+        // question's options as its answers ("input:" + the answered input).
         if action == "allow" || action == "deny" {
             let _ = reply.0.send(action.to_string());
-        } else if let Some(i) = action.strip_prefix("answer:").and_then(|i| i.parse::<usize>().ok()) {
-            if let Some(answered) = input.as_ref().and_then(|v| claude::answered_input(v, i)) {
+        } else if let Some((payload, picks)) = ask.as_ref() {
+            if let Some(answered) = payload.get("tool_input").and_then(|v| claude::answered_input(v, picks)) {
                 let _ = reply.0.send(format!("input:{answered}"));
             }
         }
@@ -1942,9 +1956,7 @@ fn on_claude(state: &mut State, event: &str, payload: &serde_json::Value, reply:
                 }
                 // A question: its input, to answer it with the option clicked.
                 if payload.get("tool_name").and_then(|t| t.as_str()) == Some("AskUserQuestion") {
-                    if let Some(input) = payload.get("tool_input") {
-                        state.ask_inputs.insert(ask_id.clone(), input.clone());
-                    }
+                    state.ask_inputs.insert(ask_id.clone(), (payload.clone(), Vec::new()));
                 }
             }
             shows(state, list);
@@ -5439,10 +5451,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::var_os("KANMURI_DEMO_ASK").is_some() {
         // A question from Claude Code waiting for Allow / Deny (nobody gets the answer);
-        // KANMURI_DEMO_ASK=question: a multiple-choice AskUserQuestion instead.
-        let question = std::env::var("KANMURI_DEMO_ASK").is_ok_and(|v| v == "question");
+        // KANMURI_DEMO_ASK=question: a multiple-choice AskUserQuestion instead;
+        // =questions: three of them, KANMURI_DEMO_ASK_CLICKS=<n> clicks the
+        // first option n times through `answer` (the island's own path).
+        let kind = std::env::var("KANMURI_DEMO_ASK").unwrap_or_default();
+        let question = kind == "question";
         with_state(|state| {
-            let p = if question {
+            let p = if kind == "questions" {
+                let q = |text: &str, header: &str, labels: &[&str]| serde_json::json!({ "question": text, "header": header, "multiSelect": false,
+                    "options": labels.iter().map(|l| serde_json::json!({ "label": l, "description": "" })).collect::<Vec<_>>() });
+                serde_json::json!({ "session_id": "demo", "cwd": "C:\\Codingers\\kanmuri", "tool_name": "AskUserQuestion",
+                    "tool_input": { "questions": [
+                        q("How should the new endpoint be locked?", "Lock", &["Device signature", "COURIER_KEY only", "Ask Shan first"]),
+                        q("Which map on Android?", "Map", &["MapLibre", "Google Maps SDK", "osmdroid"]),
+                        q("Start now or wait for the reference?", "Start", &["Start now", "Wait"]),
+                    ] } })
+            } else if question {
                 serde_json::json!({ "session_id": "demo", "cwd": "C:\\Codingers\\kanmuri", "tool_name": "AskUserQuestion",
                     "tool_input": { "questions": [{ "question": "Where should the build run?", "header": "Build in", "multiSelect": false,
                         "options": [{ "label": "Install here", "description": "" }, { "label": "Office PC", "description": "" }, { "label": "NotchDeck first", "description": "" }] }] } })
@@ -5453,6 +5477,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let claude::Plan::Show(list) = claude::plan("PermissionRequest", &p, "claude:demo:ask:1") {
                 for json in list {
                     upsert_json(state, json, 0);
+                }
+            }
+            if kind == "questions" {
+                let (tx, rx) = std::sync::mpsc::channel();
+                state.pending.insert("claude:demo:ask:1".into(), island_webhook::Reply(tx));
+                state.ask_inputs.insert("claude:demo:ask:1".into(), (p.clone(), Vec::new()));
+                let clicks = std::env::var("KANMURI_DEMO_ASK_CLICKS").ok().and_then(|n| n.parse().ok()).unwrap_or(0usize);
+                for _ in 0..clicks {
+                    answer(state, "claude:demo:ask:1", "answer:0", 0);
+                }
+                // What Claude Code would get back, for checking by eye.
+                if let Ok(sent) = rx.try_recv() {
+                    eprintln!("demo ask reply: {sent}");
                 }
             }
         });
