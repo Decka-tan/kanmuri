@@ -818,7 +818,7 @@ component SlotZone inherits Rectangle {
         if root.kind == "network" : NetIcon { name: root.net; y: (parent.height - self.height) / 2; }
         if root.kind == "battery" : BatteryMark { level: root.level; empty: root.battery == ""; y: (parent.height - self.height) / 2; }
         if root.kind == "battery" : Text { text: root.battery == "" ? "n/a" : root.battery; color: root.battery == "" ? K.hint : K.text-2; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-        if root.kind == "prayer" || root.kind == "cpu" || root.kind == "memory" || root.kind == "disk" : Text {
+        if root.kind == "prayer" || root.kind == "cpu" || root.kind == "memory" || root.kind == "disk" || root.kind == "japan" || root.kind == "china" || root.kind == "usage" : Text {
             text: root.text;
             color: K.text-2;
             font-size: 13px;
@@ -1342,7 +1342,7 @@ export component SettingsWindow inherits Window {
                         spacing: 8px;
                         Text { text: root.slot-side == "left" ? "Left of the time" : "Right of the time"; color: K.ink; font-size: 13.5px; font-weight: 500; }
                         Text {
-                            text: "Battery shows only on a laptop. Prayer is the next one (place in Settings > Prayer). CPU, RAM and Disk update every 2 s while the island is up.";
+                            text: "Battery shows only on a laptop. Prayer is the next one (place in Settings > Prayer). CPU, RAM and Disk update every 2 s while the island is up. Japan and China time for supplier hours; AI usage is the Claude Code account in use, its most-used limit.";
                             color: K.hint;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -1351,6 +1351,14 @@ export component SettingsWindow inherits Window {
                             alignment: start;
                             Segmented {
                                 choices: [{id: "", label: "None"}, {id: "date", label: "Date"}, {id: "network", label: "Network"}, {id: "battery", label: "Battery"}, {id: "prayer", label: "Prayer"}, {id: "cpu", label: "CPU"}, {id: "memory", label: "RAM"}, {id: "disk", label: "Disk"}];
+                                value: root.slot-side == "left" ? root.s.idle-left : root.s.idle-right;
+                                picked(id) => { root.slot-picked(root.slot-side, id); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Segmented {
+                                choices: [{id: "japan", label: "Japan time"}, {id: "china", label: "China time"}, {id: "usage", label: "AI usage"}];
                                 value: root.slot-side == "left" ? root.s.idle-left : root.s.idle-right;
                                 picked(id) => { root.slot-picked(root.slot-side, id); }
                             }

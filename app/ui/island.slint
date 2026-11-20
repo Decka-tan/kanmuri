@@ -1031,7 +1031,7 @@ component IdleSlot inherits HorizontalLayout {
     if root.kind == "network" : SysIcon { name: root.net; y: (parent.height - self.height) / 2; }
     if root.kind == "battery" : BatteryIcon { level: root.level; charging: root.charging; y: (parent.height - self.height) / 2; }
     if root.kind == "battery" : Text { text: root.battery; color: Mini.text-2; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-    if root.kind == "prayer" || root.kind == "cpu" || root.kind == "memory" || root.kind == "disk" : Text {
+    if root.kind == "prayer" || root.kind == "cpu" || root.kind == "memory" || root.kind == "disk" || root.kind == "japan" || root.kind == "china" || root.kind == "usage" : Text {
         text: root.text;
         color: Mini.text-2;
         font-size: 13px;
@@ -2001,7 +2001,7 @@ component CalcPage inherits Rectangle {
             width: parent.width - 60px;
             height: parent.height;
             vertical-alignment: center;
-            text: "1500*3 · 15.000 jpy · 2jt idr to jpy · 200rb - 10%";
+            text: "Type a sum, or an amount with a currency";
             color: Mini.faint;
             font-size: 16px;
             overflow: elide;
@@ -2019,6 +2019,30 @@ component CalcPage inherits Rectangle {
             selection-background-color: root.accent.with-alpha(0.4);
             edited => { root.edited(self.text); }
             accepted => { root.copy(); }
+        }
+    }
+    // The legend while the field is empty: what can be typed, and what it does.
+    property <[{ ex: string, means: string }]> legend: [
+        { ex: "1500*3", means: "sum  ( + - * / : ^ ( ) )" },
+        { ex: "15.000 jpy", means: "yen to rupiah" },
+        { ex: "15rb · 2jt · 500k", means: "thousand, million" },
+        { ex: "2jt idr to jpy", means: "any pair: cny, usd, hkd…" },
+        { ex: "200rb - 10%", means: "take 10% off" },
+        { ex: "Enter", means: "copy the answer" },
+    ];
+    if root.text == "" : Rectangle {
+        x: 32px;
+        y: 70px;
+        width: root.width - 64px;
+        height: 58px;
+        for item[i] in root.legend : HorizontalLayout {
+            x: mod(i, 2) == 0 ? 0 : parent.width / 2;
+            y: floor(i / 2) * 20px;
+            width: parent.width / 2;
+            height: 18px;
+            spacing: 10px;
+            Text { width: 118px; text: item.ex; color: Mini.text-2; font-size: 12px; font-weight: 700; vertical-alignment: center; overflow: elide; }
+            Text { text: item.means; color: Mini.label; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
         }
     }
     answer-area := TouchArea {

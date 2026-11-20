@@ -123,6 +123,8 @@ const USAGE_GAP: f32 = 5.0;
 /// The open Accounts page reads its usage again this often (the network is
 /// still asked at most every five minutes per account, usage.rs).
 const USAGE_SWEEP_S: i64 = 5 * 60;
+/// A limit used this much (0..1) pops up a warning, once per window and reset.
+const USAGE_WARN: f32 = 0.9;
 /// A Claude Code session not heard from this long no longer lights its account.
 const CLAUDE_SESSION_QUIET_MS: u64 = 30 * 60 * 1000;
 /// Prayer: the timeline's width (the right column) and the room between two
@@ -241,6 +243,9 @@ struct State {
     /// Claude Code sessions heard from: session id → (its config dir as
     /// `accounts::norm_dir` writes it, last heard, ms).
     claude_sessions: std::collections::HashMap<String, (String, u64)>,
+    /// Usage limits already warned about ("account|window|resets").
+    usage_warned: std::collections::HashSet<String>,
+    usage_warn_due: bool,
     /// What is typed in the Calculator (kept while the island closes).
     calc_input: String,
     /// The Control page: what it shows, a line after a failed change, the
@@ -1442,6 +1447,9 @@ fn refresh_now(ui: &Island) {
     with_state(|state| {
         let now = now_ms(state.started);
         daily_tick(state, now);
+        if std::mem::take(&mut state.usage_warn_due) {
+            usage_warnings(state, now);
+        }
         // The weather on the Control page: asked for when it is open and the reading is old.
         if state.mode == Mode::Expanded && state.active_tab == "control" {
             weather_due(ui, state, now);
@@ -1598,10 +1606,17 @@ fn refresh_now(ui: &Island) {
         let shelf_rows: Vec<ShelfRow> = state.data.shelf.iter().map(|f| ShelfRow { name: f.name().into(), detail: f.detail().into() }).collect();
         ui.set_shelf(ModelRc::new(VecModel::from(shelf_rows)));
         let accounts_open = state.mode == Mode::Expanded && state.active_tab == "accounts";
+        // Usage is read when Accounts opens, and every USAGE_SWEEP_S after
+        // that (open or not: the closed island's AI usage side and the warning
+        // near a limit need it; the network is asked at most every 5 min).
         let unix = usage::now_s();
-        if accounts_open && (!state.accounts_open || unix - state.usage_swept >= USAGE_SWEEP_S) {
+        let due = unix - state.usage_swept >= USAGE_SWEEP_S && accounts::installed() && !snapshot_mode();
+        if accounts_open && !state.accounts_open || due {
             state.usage_swept = unix;
             accounts_opened(ui);
+            // On what the last sweep read (this one lands in the background),
+            // at the start of the next refresh (the view is borrowed here).
+            state.usage_warn_due = true;
         }
         state.accounts_open = accounts_open;
         // Sessions quiet for half an hour are taken as gone (a closed terminal sends no SessionEnd).
@@ -1883,7 +1898,7 @@ fn refresh_now(ui: &Island) {
         let every = match () {
             _ if !idle_shown => 0,
             _ if is_stat(&l) || is_stat(&r) => STATS_MS,
-            _ if l == "prayer" || r == "prayer" => 30_000,
+            _ if [&l, &r].iter().any(|k| matches!(k.as_str(), "prayer" | "japan" | "china" | "usage")) => 30_000,
             _ => 0,
         };
         if every != state.stats_every {
@@ -2668,7 +2683,49 @@ fn slot_room(k: &str) -> f32 {
         "cpu" => 72.0,
         "memory" => 74.0,
         "disk" => 62.0,
+        // "JP 03:19", "CN 02:19"
+        "japan" | "china" => 70.0,
+        // "Claude 100%"
+        "usage" => 96.0,
         _ => 0.0,
+    }
+}
+
+/// "03:19" at a fixed UTC offset in hours (Japan +9, China +8: neither moves its clocks).
+fn time_at(offset_h: i64) -> String {
+    let now = usage::now_s() + offset_h * 3600;
+    let s = now.rem_euclid(86_400);
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+}
+
+/// The Claude Code account in use (the one running sessions are on, else the
+/// switch's choice) and its most-used limit, "Claude 45%"; "Claude –" when unknown.
+fn usage_short(state: &State) -> String {
+    let in_use: Vec<String> = state.claude_sessions.values().map(|(d, _)| d.clone()).collect();
+    let list = accounts::with_claude_in_use(accounts::load(), &in_use);
+    let most = list
+        .iter()
+        .filter(|a| a.service == "claude" && a.active)
+        .flat_map(|a| usage::view(a).rows)
+        .map(|r| r.used)
+        .fold(None::<f32>, |m, u| Some(m.map_or(u, |m| m.max(u))));
+    match most {
+        Some(u) => format!("Claude {}%", (u * 100.0).round() as i64),
+        None => "Claude –".into(),
+    }
+}
+
+/// A limit of any Claude Code / Codex account at USAGE_WARN or more: one
+/// pop-up per account, window and reset (not again until it resets).
+fn usage_warnings(state: &mut State, now: u64) {
+    for a in accounts::load().iter().filter(|a| a.service == "claude" || a.service == "codex") {
+        for r in usage::view(a).rows.iter().filter(|r| r.used >= USAGE_WARN) {
+            let key = format!("{}|{}|{}", a.id, r.label, r.resets);
+            if state.usage_warned.insert(key) {
+                let title = format!("{} · {} {}", a.name, r.label, r.used_text);
+                upsert_json(state, serde_json::json!({ "id": format!("usage:warn:{}", a.id), "source": "icon:timer", "kind": "alert", "title": title, "body": r.resets }), now);
+            }
+        }
     }
 }
 
@@ -2707,6 +2764,9 @@ fn idle_texts(ui: &Island, read_stats: bool) {
         let pct = |v: Option<u32>| v.map_or("–".to_string(), |p| format!("{p}%"));
         match (k, stats) {
             ("prayer", _) => with_state(|s| next_prayer_short(&mut s.prayer_day, &s.settings)).unwrap_or_default().into(),
+            ("japan", _) => format!("JP {}", time_at(9)).into(),
+            ("china", _) => format!("CN {}", time_at(8)).into(),
+            ("usage", _) => with_state(|s| usage_short(s)).unwrap_or_default().into(),
             ("cpu", Some((c, _, _))) => format!("CPU {}", pct(c)).into(),
             ("memory", Some((_, mem, _))) => format!("RAM {}", pct(mem)).into(),
             ("disk", Some((_, _, d))) => format!("C: {}", pct(d)).into(),
@@ -2732,6 +2792,9 @@ fn slot_preview(kind: &str, s: &Settings) -> String {
     let pct = |v: Option<u32>| v.map_or("–".to_string(), |p| format!("{p}%"));
     match kind {
         "prayer" => next_prayer_short(&mut None, s),
+        "japan" => format!("JP {}", time_at(9)),
+        "china" => format!("CN {}", time_at(8)),
+        "usage" => with_state(|st| usage_short(st)).unwrap_or_else(|| "Claude –".into()),
         "cpu" => format!("CPU {}", pct(stats::cpu_percent())),
         "memory" => format!("RAM {}", pct(stats::memory_percent())),
         "disk" => format!("C: {}", pct(stats::disk_percent())),
@@ -4698,6 +4761,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             accounts_open: false,
             usage_swept: 0,
             claude_sessions: Default::default(),
+            usage_warned: Default::default(),
+            usage_warn_due: false,
             calc_input: std::env::var("KANMURI_DEMO_CALC").unwrap_or_default(),
             control: control::Snapshot::default(),
             control_note: String::new(),
