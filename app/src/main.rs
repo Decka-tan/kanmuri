@@ -4893,9 +4893,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if busy {
             return;
         }
-        // Claude Desktop restarts on a switch: the first click only asks.
+        // A switch that closes something (Claude Desktop restarts, Claude Code's
+        // terminals close): the first click only asks.
         let confirm = accounts::needs_confirm(&id);
-        let asked = with_state(|state| state.account_hint.0 == id && confirm.is_some_and(|c| state.account_hint.1 == c)).unwrap_or(false);
+        let asked = with_state(|state| state.account_hint.0 == id && confirm.as_ref().is_some_and(|c| state.account_hint.1 == *c)).unwrap_or(false);
         if let Some(line) = confirm.filter(|_| !asked) {
             with_state(|state| state.account_hint = (id.clone(), line.to_string()));
             refresh(&ui);

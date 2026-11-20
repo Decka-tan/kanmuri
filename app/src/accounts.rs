@@ -111,10 +111,110 @@ pub fn with_claude_in_use(mut list: Vec<Account>, in_use: &[String]) -> Vec<Acco
     list
 }
 
-/// A Claude Desktop switch restarts Claude: the island asks for a second click first.
-/// Switching restarts Claude Desktop: the first click asks. The line to ask with, or None.
-pub fn needs_confirm(id: &str) -> Option<&'static str> {
-    load().iter().any(|a| a.id == id && a.service == "desktop" && !a.active).then_some("Click again to restart Claude")
+/// A switch that closes something asks for a second click first: Claude
+/// Desktop restarts, and a Claude Code switch closes the terminals running
+/// Claude Code (they would stay on the old account). The line to ask with, or None.
+pub fn needs_confirm(id: &str) -> Option<String> {
+    let a = load().into_iter().find(|a| a.id == id && !a.active)?;
+    match a.service.as_str() {
+        "desktop" => Some("Click again to restart Claude".into()),
+        "claude" => match claude_terminals().len() {
+            0 => None,
+            1 => Some("Click again: closes 1 Claude Code terminal".into()),
+            n => Some(format!("Click again: closes {n} Claude Code terminals")),
+        },
+        _ => None,
+    }
+}
+
+/// Shells Claude Code runs in, from (pid, parent pid, exe name): the parent of
+/// each claude.exe when that parent is a shell. Claude Desktop is claude.exe
+/// too, but started by Explorer, and the Claude Code inside it is started by
+/// Desktop: neither has a shell parent, so neither is touched.
+pub fn terminal_shells(procs: &[(u32, u32, String)]) -> Vec<u32> {
+    const SHELLS: [&str; 8] = ["powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "sh.exe", "zsh.exe", "fish.exe", "nu.exe"];
+    let mut out: Vec<u32> = procs
+        .iter()
+        .filter(|(_, _, name)| name.eq_ignore_ascii_case("claude.exe"))
+        .filter_map(|(_, ppid, _)| procs.iter().find(|(pid, _, _)| pid == ppid))
+        .filter(|(_, _, name)| SHELLS.iter().any(|s| name.eq_ignore_ascii_case(s)))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The shells running Claude Code now (Toolhelp: quick, no PowerShell).
+fn claude_terminals() -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut procs = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            procs.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    terminal_shells(&procs)
+}
+
+/// Closes the terminals running Claude Code: each shell with everything under
+/// it (Claude Code, its tools), so the terminal tab closes. How many.
+fn close_claude_terminals() -> usize {
+    use std::os::windows::process::CommandExt;
+    claude_terminals()
+        .into_iter()
+        .filter(|pid| {
+            std::process::Command::new("taskkill.exe")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .count()
+}
+
+/// VS Code's terminals take their variables from VS Code, read once when it
+/// opened, so a new terminal there would still be on the old account. Its
+/// `terminal.integrated.env.windows` sets the account for them (null for the
+/// default: removes a CLAUDE_CONFIG_DIR VS Code may have started with). Only
+/// settings files that are plain JSON are changed (a backup is kept the first
+/// time); one with comments is left alone. How many were changed.
+fn set_vscode_terminal_env(var: &str, value: Option<&str>) -> usize {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    ["Code", "Code - Insiders", "Cursor"]
+        .iter()
+        .map(|app| appdata.join(app).join("User").join("settings.json"))
+        .filter(|p| p.exists())
+        .filter(|p| {
+            let Some(mut v) = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return false };
+            let Some(o) = v.as_object_mut() else { return false };
+            let env = o.entry("terminal.integrated.env.windows").or_insert_with(|| Value::Object(Default::default()));
+            let Some(env) = env.as_object_mut() else { return false };
+            let new = value.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null);
+            if env.get(var) == Some(&new) {
+                return false;
+            }
+            env.insert(var.to_string(), new);
+            let backup = p.with_extension("json.bak-kanmuri");
+            if !backup.exists() {
+                let _ = std::fs::copy(p, &backup);
+            }
+            let mut out = Vec::new();
+            let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
+            if serde::Serialize::serialize(&v, &mut ser).is_err() {
+                return false;
+            }
+            let tmp = p.with_extension("json.kanmuri.tmp");
+            std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, p).is_ok()
+        })
+        .count()
 }
 
 /// Closes Claude Desktop and opens it again, so it reads chats copied into
@@ -423,10 +523,21 @@ pub fn switch(id: &str) -> Result<String, String> {
             let var = if service == "claude" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" };
             let is_default = acc.get("isDefault").and_then(|x| x.as_bool()).unwrap_or(false);
             let dir = acc.get("dir").and_then(|x| x.as_str()).unwrap_or("");
-            set_user_env(var, if is_default || dir.is_empty() { None } else { Some(dir) })?;
+            let value = if is_default || dir.is_empty() { None } else { Some(dir) };
+            set_user_env(var, value)?;
             set_active(&mut state, &service, id);
             write_state(&path, &state)?;
-            Ok(format!("{name}: new terminals use it"))
+            if service != "claude" {
+                return Ok(format!("{name}: new terminals use it"));
+            }
+            // Claude Code: VS Code's terminals follow too, and the ones still
+            // running Claude Code on the old account close (asked first).
+            set_vscode_terminal_env(var, value);
+            Ok(match close_claude_terminals() {
+                0 => format!("{name}: new terminals use it"),
+                1 => format!("{name}: closed 1 terminal, new ones use it"),
+                n => format!("{name}: closed {n} terminals, new ones use it"),
+            })
         }
         "desktop" => {
             let current = current_id.as_deref().and_then(|cid| {
@@ -957,6 +1068,37 @@ mod tests {
     #[test]
     fn base64url_reads_jwt_payloads() {
         assert_eq!(base64url("eyJlbWFpbCI6ImFAeC5jb20ifQ").unwrap(), br#"{"email":"a@x.com"}"#);
+    }
+
+    #[test]
+    fn only_shells_running_claude_code_close() {
+        let p = |pid: u32, ppid: u32, name: &str| (pid, ppid, name.to_string());
+        let procs = vec![
+            p(1, 0, "explorer.exe"),
+            // Claude Desktop and the Claude Code inside it.
+            p(10, 1, "Claude.exe"),
+            p(11, 10, "claude.exe"),
+            // A VS Code terminal and a Windows Terminal tab running Claude Code.
+            p(20, 2, "powershell.exe"),
+            p(21, 20, "claude.exe"),
+            p(30, 3, "pwsh.exe"),
+            p(31, 30, "claude.exe"),
+            p(32, 30, "claude.exe"),
+            // A shell with no Claude Code in it.
+            p(40, 2, "cmd.exe"),
+            p(41, 40, "node.exe"),
+        ];
+        assert_eq!(terminal_shells(&procs), vec![20, 30]);
+    }
+
+    /// Live, by hand (closes nothing): `APPDATA=<scratch copy> cargo test -- --ignored live_claude_terminals --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_claude_terminals() {
+        println!("shells running Claude Code: {:?}", claude_terminals());
+        println!("VS Code settings changed: {}", set_vscode_terminal_env("CLAUDE_CONFIG_DIR", Some(r"C:\X\team")));
+        println!("again (no change): {}", set_vscode_terminal_env("CLAUDE_CONFIG_DIR", Some(r"C:\X\team")));
+        println!("default (null): {}", set_vscode_terminal_env("CLAUDE_CONFIG_DIR", None));
     }
 
     #[test]
