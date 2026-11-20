@@ -2009,6 +2009,13 @@ fn on_claude(state: &mut State, event: &str, payload: &serde_json::Value, reply:
     if !state.settings.is_on("claude") {
         return;
     }
+    // The session moved on (a tool runs, a new prompt, it stopped): a question
+    // still on the island was answered in the terminal, so it goes (the
+    // owner, 21 Nov 2026: it stayed after he picked in the terminal).
+    // Not on Notification: Claude Code sends that while a question waits.
+    if matches!(event, "PreToolUse" | "UserPromptSubmit" | "Stop" | "SessionEnd") {
+        end_prefix(state, &format!("claude:{}:ask:", claude::session(payload)), now);
+    }
     state.ask_seq += 1;
     let ask_id = format!("claude:{}:ask:{}", claude::session(payload), state.ask_seq);
     let shows = |state: &mut State, list: Vec<serde_json::Value>| {
