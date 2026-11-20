@@ -1986,11 +1986,16 @@ component CalcPage inherits Rectangle {
             input.focus();
         }
     }
+    // Laid out from the page's height: 16 px at the sides and the bottom, as elsewhere.
+    property <length> pad: 16px;
+    property <length> top: 10px;
+    property <length> field-h: 38px;
+    property <length> below-y: root.top + root.field-h + 10px;
     Rectangle {
-        x: 16px;
-        y: 14px;
-        width: root.width - 32px;
-        height: 46px;
+        x: root.pad;
+        y: root.top;
+        width: root.width - 2 * root.pad;
+        height: root.field-h;
         border-radius: 14px;
         background: Mini.wash.with-alpha(min(1, 0.078 * Mini.wk));
         border-width: input.has-focus ? 1.5px : 0px;
@@ -2031,13 +2036,13 @@ component CalcPage inherits Rectangle {
         { ex: "Enter", means: "copy the answer" },
     ];
     if root.text == "" : Rectangle {
-        x: 32px;
-        y: 70px;
-        width: root.width - 64px;
-        height: 58px;
+        x: root.pad + 16px;
+        y: root.below-y;
+        width: root.width - 2 * root.pad - 32px;
+        height: root.height - root.below-y - 14px;
         for item[i] in root.legend : HorizontalLayout {
             x: mod(i, 2) == 0 ? 0 : parent.width / 2;
-            y: floor(i / 2) * 20px;
+            y: floor(i / 2) * 18px;
             width: parent.width / 2;
             height: 18px;
             spacing: 10px;
@@ -2046,10 +2051,10 @@ component CalcPage inherits Rectangle {
         }
     }
     answer-area := TouchArea {
-        x: 16px;
-        y: 72px;
-        width: root.width - 32px;
-        height: 58px;
+        x: root.pad;
+        y: root.below-y;
+        width: root.width - 2 * root.pad;
+        height: root.height - root.below-y - 14px;
         mouse-cursor: root.value == "" ? default : pointer;
         clicked => { if root.value != "" { root.copy(); } }
         VerticalLayout {
