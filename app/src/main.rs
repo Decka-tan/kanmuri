@@ -34,6 +34,7 @@ mod control;
 mod pixels;
 mod stats;
 mod usage;
+mod rates;
 mod store;
 mod theme;
 
@@ -240,6 +241,8 @@ struct State {
     /// Claude Code sessions heard from: session id → (its config dir as
     /// `accounts::norm_dir` writes it, last heard, ms).
     claude_sessions: std::collections::HashMap<String, (String, u64)>,
+    /// What is typed in the Calculator (kept while the island closes).
+    calc_input: String,
     /// The Control page: what it shows, a line after a failed change, the
     /// page open at the last refresh, and the worker that reads and changes.
     control: control::Snapshot,
@@ -1172,6 +1175,18 @@ fn morph_to(ui: &Island, state: &mut State, target: (f32, f32)) {
 /// Shows what the arbiter and the modules say, sizes the island, sets the one timer.
 /// The Accounts tab: the Claude Desktop, Claude Code and Codex accounts, one column per app.
 /// Returns the page's height: the tallest column (its title, its chips stacked).
+/// The Calculator's answer to what is typed (the text itself stays the input's own).
+fn set_calc(ui: &Island, input: &str) {
+    let rates = rates::current();
+    let (value, detail) = match island_core::calc::answer(input, rates.as_ref()) {
+        Some(a) => (a.value, a.detail),
+        None if rates.is_none() && island_core::calc::wants_rates(input) => (String::new(), "Getting today's rates…".to_string()),
+        None => (String::new(), String::new()),
+    };
+    ui.set_calc_value(value.into());
+    ui.set_calc_detail(detail.into());
+}
+
 fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[String], claude_in_use: &[String]) -> f32 {
     ui.set_account_hint_id(hint.0.as_str().into());
     ui.set_account_hint(hint.1.as_str().into());
@@ -1500,6 +1515,9 @@ fn refresh_now(ui: &Island) {
         if accounts::installed() {
             tab_ids.push(("accounts", "Accounts"));
         }
+        if state.settings.is_on("calc") {
+            tab_ids.push(("calc", "Calculator"));
+        }
         let tabs: Vec<TabInfo> = tab_ids.iter().map(|(id, name)| TabInfo { id: (*id).into(), label: (*name).into() }).collect();
         if !tabs.iter().any(|t| t.id == state.active_tab.as_str()) {
             state.active_tab = tab_ids.first().map_or("notifications", |t| t.0).into();
@@ -1565,6 +1583,13 @@ fn refresh_now(ui: &Island) {
         // Day Progress moves with the clock's per-minute wake (no timer of its own).
         if state.active_tab == "day" {
             ui.set_day(day_view(&mut state.prayer_day, &state.settings));
+        }
+        if state.active_tab == "calc" {
+            // The field owns its text; Rust fills it only when it starts empty (KANMURI_DEMO_CALC).
+            if ui.get_calc_text().is_empty() && !state.calc_input.is_empty() {
+                ui.set_calc_text(state.calc_input.as_str().into());
+            }
+            set_calc(ui, &state.calc_input);
         }
         let tasks: Vec<TaskRow> = state.data.todo.ordered().into_iter().map(|t| TaskRow { id: t.id as i32, text: t.text.as_str().into(), done: t.done }).collect();
         ui.set_tasks(ModelRc::new(VecModel::from(tasks)));
@@ -1750,7 +1775,7 @@ fn refresh_now(ui: &Island) {
             Mode::Expanded => {
                 let page = match state.active_tab.as_str() {
                     "music" if has_lyrics => sizes.expanded_tall_h - EXPANDED_CHROME,
-                    "music" | "prayer" | "day" => page_h,
+                    "music" | "prayer" | "day" | "calc" => page_h,
                     "accounts" => accounts_h.max(page_h),
                     "control" => control_h.max(page_h),
                     _ if state.notifications.is_empty() && ask_count == 0 => page_h,
@@ -4673,6 +4698,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             accounts_open: false,
             usage_swept: 0,
             claude_sessions: Default::default(),
+            calc_input: std::env::var("KANMURI_DEMO_CALC").unwrap_or_default(),
             control: control::Snapshot::default(),
             control_note: String::new(),
             control_open: false,
@@ -5193,6 +5219,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         refresh(&ui);
     });
 
+    let weak = ui.as_weak();
+    ui.on_calc_edited(move |text| {
+        let Some(ui) = weak.upgrade() else { return };
+        with_state(|state| state.calc_input = text.to_string());
+        if island_core::calc::wants_rates(&text) {
+            let weak = ui.as_weak();
+            rates::refresh_in_background(move || {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        let input = with_state(|state| state.calc_input.clone()).unwrap_or_default();
+                        set_calc(&ui, &input);
+                    }
+                });
+            });
+        }
+        set_calc(&ui, &text);
+    });
+    let weak = ui.as_weak();
+    ui.on_calc_copy(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let input = with_state(|state| state.calc_input.clone()).unwrap_or_default();
+        if let Some(a) = island_core::calc::answer(&input, rates::current().as_ref()) {
+            if shelf::copy_text(&a.copy) {
+                ui.set_calc_detail(format!("Copied {}", a.copy).into());
+            }
+        }
+    });
     let weak = ui.as_weak();
     ui.on_todo_add(move |text| {
         let Some(ui) = weak.upgrade() else { return };

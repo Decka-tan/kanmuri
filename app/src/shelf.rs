@@ -135,6 +135,27 @@ pub fn copy(path: &str) -> bool {
     }
 }
 
+/// Puts text on the clipboard (CF_UNICODETEXT).
+pub fn copy_text(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, wide.len() * 2) else { return false };
+        let ptr = GlobalLock(mem) as *mut u16;
+        if ptr.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(mem);
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(mem.0))).is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

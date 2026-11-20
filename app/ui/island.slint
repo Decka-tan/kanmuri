@@ -461,7 +461,7 @@ global Glyphs {
     out property <string> night: "M 19.5 14.5 A 8 8 0 1 1 9.5 4.5 A 6.3 6.3 0 0 0 19.5 14.5 Z M 17.5 2.5 V 6.5 M 15.5 4.5 H 19.5";
     out property <string> mosque: "M 3 20.5 H 21 M 6 20.5 V 13.5 A 6 6 0 0 1 18 13.5 V 20.5 M 12 7.5 V 4 M 10.5 20.5 V 17.5 A 1.5 1.5 0 0 1 13.5 17.5 V 20.5";
     public pure function tab(id: string) -> string {
-        return id == "day" ? "\u{EB05}" : id == "notifications" ? "\u{EA8F}" : id == "music" ? "\u{EC4F}" : id == "lyrics" ? "\u{E8E4}" : id == "accounts" ? "\u{E716}" : id == "control" ? "\u{E9E9}" : "\u{E8D6}";
+        return id == "calc" ? "\u{E8EF}" : id == "day" ? "\u{EB05}" : id == "notifications" ? "\u{EA8F}" : id == "music" ? "\u{EC4F}" : id == "lyrics" ? "\u{E8E4}" : id == "accounts" ? "\u{E716}" : id == "control" ? "\u{E9E9}" : "\u{E8D6}";
     }
     public pure function service(title: string) -> string {
         return title == "Claude Desktop" ? "\u{E7F4}" : title == "Claude Code" ? "\u{E756}" : "\u{E943}";
@@ -1970,6 +1970,85 @@ component DayPage inherits Rectangle {
     }
 }
 
+// Calculator (as a sum typed in Chrome's address bar): one field, the answer
+// under it while typing; Enter or a click on the answer copies it.
+component CalcPage inherits Rectangle {
+    in property <bool> live;
+    in-out property <string> text;
+    in property <string> value;
+    in property <string> detail;
+    in property <color> accent;
+    callback edited(string);
+    callback copy();
+    // Opening the tab puts the cursor in the field.
+    changed live => {
+        if self.live {
+            input.focus();
+        }
+    }
+    Rectangle {
+        x: 16px;
+        y: 14px;
+        width: root.width - 32px;
+        height: 46px;
+        border-radius: 14px;
+        background: Mini.wash.with-alpha(min(1, 0.078 * Mini.wk));
+        border-width: input.has-focus ? 1.5px : 0px;
+        border-color: root.accent.with-alpha(0.7);
+        Glyph { x: 16px; width: 16px; text: "\u{E8EF}"; font-size: 15px; color: Mini.label; }
+        if root.text == "" : Text {
+            x: 44px;
+            width: parent.width - 60px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: "1500*3 · 15.000 jpy · 2jt idr to jpy · 200rb - 10%";
+            color: Mini.faint;
+            font-size: 16px;
+            overflow: elide;
+        }
+        input := TextInput {
+            x: 44px;
+            width: parent.width - 60px;
+            height: parent.height;
+            vertical-alignment: center;
+            text <=> root.text;
+            color: Mini.ink;
+            font-size: 18px;
+            font-weight: 600;
+            single-line: true;
+            selection-background-color: root.accent.with-alpha(0.4);
+            edited => { root.edited(self.text); }
+            accepted => { root.copy(); }
+        }
+    }
+    answer-area := TouchArea {
+        x: 16px;
+        y: 72px;
+        width: root.width - 32px;
+        height: 58px;
+        mouse-cursor: root.value == "" ? default : pointer;
+        clicked => { if root.value != "" { root.copy(); } }
+        VerticalLayout {
+            padding-left: 16px;
+            spacing: 2px;
+            alignment: start;
+            Text {
+                text: root.value == "" ? " " : "= " + root.value;
+                color: answer-area.has-hover ? root.accent.brighter(0.15) : root.accent;
+                font-size: 28px;
+                font-weight: 700;
+                overflow: elide;
+            }
+            Text {
+                text: root.detail != "" ? root.detail : root.value != "" ? "Enter or click to copy" : "";
+                color: Mini.label;
+                font-size: 11.5px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 // Prayer: the next prayer and the time left on the left; on the right the
 // day's marks and the five prayers on a rolling line, the current one always
 // in the middle, the part already gone filled, now marked above it between
@@ -2265,6 +2344,13 @@ export component Island inherits Window {
     callback focus-command(string);
     // "drink", "undo".
     callback water-command(string);
+    // The Calculator: what is typed (Rust sets it only at start, for snapshots),
+    // the answer and a line about it.
+    in-out property <string> calc-text;
+    in property <string> calc-value;
+    in property <string> calc-detail;
+    callback calc-edited(string);
+    callback calc-copy();
     callback todo-add(string);
     callback todo-toggle(int);
     callback todo-remove(int);
@@ -2860,6 +2946,20 @@ export component Island inherits Window {
                     Page {
                         shown: root.active-tab == "day";
                         DayPage { width: parent.width; height: parent.height; d: root.day; }
+                    }
+                    Page {
+                        shown: root.active-tab == "calc";
+                        CalcPage {
+                            width: parent.width;
+                            height: parent.height;
+                            live: root.expanded && root.active-tab == "calc";
+                            text <=> root.calc-text;
+                            value: root.calc-value;
+                            detail: root.calc-detail;
+                            accent: Mini.accent;
+                            edited(t) => { root.calc-edited(t); }
+                            copy => { root.calc-copy(); }
+                        }
                     }
                     Page {
                         shown: root.active-tab == "control";
