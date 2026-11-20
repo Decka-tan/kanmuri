@@ -106,8 +106,7 @@ const EXPANDED_CHROME: f32 = 74.0;
 /// Notifications: a header and up to six rows in two columns ($ITEM_H + 2 each).
 const NOTIF_HEADER_H: f32 = 28.0;
 const NOTIF_ROW_PITCH: f32 = 50.0;
-/// A notification card with the peek under it and the gap (NotifPage's `pitch`).
-const NOTIF_CARD_PITCH: f32 = 82.0;
+const NOTIF_ROWS_MAX: usize = 6;
 /// Claude Code's questions shown at the top of the Notifications page.
 const ASK_ROWS_MAX: usize = 3;
 /// Accounts: one column per app, its title and its chips stacked.
@@ -244,8 +243,6 @@ struct State {
     /// Claude Code sessions heard from: session id → (its config dir as
     /// `accounts::norm_dir` writes it, last heard, ms).
     claude_sessions: std::collections::HashMap<String, (String, u64)>,
-    /// The app whose notification stack is open on the Notifications page ("" = all stacked).
-    notif_open: String,
     /// Usage limits already warned about ("account|window|resets").
     usage_warned: std::collections::HashSet<String>,
     usage_warn_due: bool,
@@ -533,24 +530,29 @@ fn notif_key(n: &notif::Notif) -> &str {
     }
 }
 
-/// The Notifications page's cards, as (index in the list, how many the
-/// app's stack holds), like an iPhone's (the owner, 21 Nov 2026): one stack
-/// an app, its newest on top (the list is newest first); with a stack open
-/// (`open`, an app's key), every notification of that app, one a card.
-fn notif_view(list: &std::collections::VecDeque<notif::Notif>, open: &str) -> Vec<(usize, usize)> {
-    if !open.is_empty() && list.iter().any(|n| notif_key(n) == open) {
-        return list.iter().enumerate().filter(|(_, n)| notif_key(n) == open).map(|(i, _)| (i, 1)).collect();
-    }
-    let mut rows: Vec<(usize, usize)> = Vec::new();
-    let mut keys: Vec<&str> = Vec::new();
+/// The most rows one app gets on the Notifications page, so a chatty app
+/// can't fill it (the owner, 18 Nov 2026).
+const NOTIF_PER_APP: usize = 2;
+
+/// The Notifications page's rows (indexes in the list, newest first): as
+/// before, one a notification, but at most NOTIF_PER_APP of each app.
+fn notif_view(list: &std::collections::VecDeque<notif::Notif>) -> Vec<usize> {
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    let mut rows = Vec::new();
     for (i, n) in list.iter().enumerate() {
         let k = notif_key(n);
-        match keys.iter().position(|x| *x == k) {
-            Some(p) => rows[p].1 += 1,
-            None => {
-                keys.push(k);
-                rows.push((i, 1));
+        let c = match seen.iter_mut().find(|(x, _)| *x == k) {
+            Some(e) => {
+                e.1 += 1;
+                e.1
             }
+            None => {
+                seen.push((k, 1));
+                1
+            }
+        };
+        if c <= NOTIF_PER_APP {
+            rows.push(i);
         }
     }
     rows
@@ -1534,23 +1536,15 @@ fn refresh_now(ui: &Island) {
         ui.set_active_tab(state.active_tab.as_str().into());
         let lyrics_on = state.settings.music.lyrics || state.settings.music.lyrics_youtube;
         ui.set_notif_total(state.notifications.len() as i32);
-        if !state.notifications.iter().any(|n| notif_key(n) == state.notif_open) {
-            // The open stack is gone (cleared, or read elsewhere).
-            state.notif_open.clear();
-        }
-        let view_rows = notif_view(&state.notifications, &state.notif_open);
-        let open_app = state.notifications.iter().find(|n| !state.notif_open.is_empty() && notif_key(n) == state.notif_open).map(|n| n.app.clone()).unwrap_or_default();
-        ui.set_notif_open_app(open_app.as_str().into());
+        let view_rows = notif_view(&state.notifications);
         let logos = &mut state.logos;
         let rows: Vec<NotifRow> = view_rows
             .iter()
-            .filter_map(|&(i, count)| state.notifications.get(i).map(|n| (i, count, n)))
-            .map(|(i, count, n)| {
+            .filter_map(|&i| state.notifications.get(i).map(|n| (i, n)))
+            .map(|(i, n)| {
                 let logo = logo_image(logos, &n.aumid, pixels::physical(LOGO_ROW, scale));
                 NotifRow {
                     index: i as i32,
-                    count: count as i32,
-                    key: notif_key(n).into(),
                     app: n.app.as_str().into(),
                     title: n.title.as_str().into(),
                     body: n.body.as_str().into(),
@@ -1804,9 +1798,9 @@ fn refresh_now(ui: &Island) {
                         // Claude Code's questions first, one a row; then the
                         // notifications in two columns (one for a single one).
                         let q = ask_count.min(ASK_ROWS_MAX);
-                        // Cards past what fits scroll (EXPANDED_MAX_H caps the panel).
-                        let n = notif_view(&state.notifications, &state.notif_open).len();
-                        (NOTIF_HEADER_H + q as f32 * NOTIF_ROW_PITCH + n as f32 * NOTIF_CARD_PITCH).max(page_h)
+                        let n = notif_view(&state.notifications).len().min(NOTIF_ROWS_MAX);
+                        let cols = if n == 1 { 1 } else { 2 };
+                        (NOTIF_HEADER_H + (q + n.div_ceil(cols)) as f32 * NOTIF_ROW_PITCH).max(page_h)
                     }
                 };
                 (sizes.expanded_w, (EXPANDED_CHROME + page).min(EXPANDED_MAX_H))
@@ -4767,7 +4761,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             accounts_open: false,
             usage_swept: 0,
             claude_sessions: Default::default(),
-            notif_open: String::new(),
             usage_warned: Default::default(),
             usage_warn_due: false,
             calc_input: std::env::var("KANMURI_DEMO_CALC").unwrap_or_default(),
@@ -5447,34 +5440,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         refresh(&ui);
     });
-    // A stack clicked opens it; the header's "‹ App" closes it.
-    let weak = ui.as_weak();
-    ui.on_notif_stack_clicked(move |key| {
-        let Some(ui) = weak.upgrade() else { return };
-        with_state(|state| state.notif_open = key.to_string());
-        refresh(&ui);
-    });
-    let weak = ui.as_weak();
-    ui.on_notif_collapse(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        with_state(|state| state.notif_open.clear());
-        refresh(&ui);
-    });
-    // The ✕ on a card: that notification, or (on a closed stack) the whole app's.
-    let weak = ui.as_weak();
-    ui.on_notif_dismiss(move |index, key| {
-        let Some(ui) = weak.upgrade() else { return };
-        with_state(|state| {
-            if key.is_empty() {
-                if (index as usize) < state.notifications.len() {
-                    state.notifications.remove(index as usize);
-                }
-            } else {
-                state.notifications.retain(|n| notif_key(n) != key.as_str());
-            }
-        });
-        refresh(&ui);
-    });
 
     // The System module's watchers cost nothing while nothing changes; its
     // switches are read per event, so turning one off needs no restart.
@@ -5592,7 +5557,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (id, app, title, body, time) in [
                 (6, "Claude", "Build finished", "All 214 tests passed on the release branch", "10:28"),
                 (5, "Discord", "#general", "The build is green, shipping tonight", "10:27"),
-                (4, "WhatsApp", "Mika", "See you at seven? I'll bring the prints", "10:24"),
+                (4, "WhatsApp", "Mika", "See you at seven? I'll bring the prints, and the two figures you asked about, the shop said the second batch lands on Tuesday so we can pick them up together after work", "10:24"),
                 (3, "Claude", "Waiting for you", "Approve the migration before it runs", "10:22"),
                 (2, "Discord", "Ren", "Pushed the fix, have a look when you can", "10:12"),
                 (1, "WhatsApp", "Mum", "Call me later", "09:58"),
@@ -5797,6 +5762,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(tab) = std::env::var("KANMURI_TAB") {
             with_state(|s| s.active_tab = tab);
         }
+        if let Some(i) = std::env::var("KANMURI_DEMO_NOTIF_OPEN").ok().and_then(|v| v.parse::<i32>().ok()) {
+            ui.set_notif_demo_open(i);
+        }
         refresh(&ui);
         snapshot::advance(1500);
         refresh(&ui);
@@ -5935,14 +5903,12 @@ mod notif_view_tests {
     use super::*;
 
     #[test]
-    fn one_stack_an_app_newest_on_top_and_an_open_stack_shows_all() {
+    fn one_app_gets_two_rows_at_most_and_the_order_stays() {
         let mk = |id: u32, app: &str| notif::Notif { id, app: app.into(), aumid: format!("{app}!App"), title: String::new(), body: String::new(), time: String::new() };
         // Newest first: five from WhatsApp around one from Discord.
         let list: std::collections::VecDeque<notif::Notif> =
             [mk(7, "WhatsApp"), mk(6, "WhatsApp"), mk(5, "WhatsApp"), mk(4, "Discord"), mk(3, "WhatsApp"), mk(2, "WhatsApp")].into_iter().collect();
-        assert_eq!(notif_view(&list, ""), vec![(0, 5), (3, 1)]);
-        assert_eq!(notif_view(&list, "WhatsApp!App"), vec![(0, 1), (1, 1), (2, 1), (4, 1), (5, 1)]);
-        assert_eq!(notif_view(&list, "Gone!App"), vec![(0, 5), (3, 1)], "a stack that is gone: all stacked");
+        assert_eq!(notif_view(&list), vec![0, 1, 3]);
     }
 }
 
