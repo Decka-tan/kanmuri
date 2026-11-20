@@ -124,13 +124,16 @@ export struct WaterView {
     due: bool,
 }
 
-// Prayer: one of the five on the day's line (evenly spaced), its label
-// right under its dot.
+// Prayer: one of the five on the rolling line (the current one in the
+// middle), its picture and label right under its dot.
 export struct PrayerMark {
     name: string,
     time: string,
+    // "dawn" | "noon" | "afternoon" | "dusk" | "night".
+    icon: string,
     dot-x: length,
     past: bool,
+    current: bool,
     next: bool,
 }
 
@@ -448,6 +451,14 @@ global Glyphs {
     out property <string> line: "\u{E90B}";
     out property <string> place: "\u{E81D}";
     // Not in Segoe Fluent: a mosque, drawn (a dome, its spire, a door).
+    // The prayers' pictures (24 x 24, stroked): Subuh the sun coming up,
+    // Dzuhur the full sun, Ashar a sun behind a cloud, Maghrib the sun going
+    // down (senja), Isya the moon and a star (malam).
+    out property <string> dawn: "M 2.5 19 H 21.5 M 7 19 A 5 5 0 0 1 17 19 M 12 3 V 10 M 9.2 5.8 L 12 3 L 14.8 5.8 M 4 13 L 5.5 14.5 M 20 13 L 18.5 14.5";
+    out property <string> noon: "M 12 7.5 A 4.5 4.5 0 1 1 12 16.5 A 4.5 4.5 0 1 1 12 7.5 Z M 12 2 V 4.2 M 12 19.8 V 22 M 2 12 H 4.2 M 19.8 12 H 22 M 4.9 4.9 L 6.5 6.5 M 17.5 17.5 L 19.1 19.1 M 4.9 19.1 L 6.5 17.5 M 17.5 6.5 L 19.1 4.9";
+    out property <string> afternoon: "M 9 2.5 V 4 M 2.5 9 H 4 M 4.4 4.4 L 5.5 5.5 M 13.6 4.4 L 12.5 5.5 M 5.8 11.8 A 3.6 3.6 0 1 1 12.6 8.4 M 8.5 20.5 H 17.5 A 3.5 3.5 0 0 0 17.5 13.5 A 5 5 0 0 0 8.2 14.6 A 3 3 0 0 0 8.5 20.5 Z";
+    out property <string> dusk: "M 2.5 19 H 21.5 M 7 19 A 5 5 0 0 1 17 19 M 12 3 V 10 M 9.2 7.2 L 12 10 L 14.8 7.2 M 4 13 L 5.5 14.5 M 20 13 L 18.5 14.5";
+    out property <string> night: "M 19.5 14.5 A 8 8 0 1 1 9.5 4.5 A 6.3 6.3 0 0 0 19.5 14.5 Z M 17.5 2.5 V 6.5 M 15.5 4.5 H 19.5";
     out property <string> mosque: "M 3 20.5 H 21 M 6 20.5 V 13.5 A 6 6 0 0 1 18 13.5 V 20.5 M 12 7.5 V 4 M 10.5 20.5 V 17.5 A 1.5 1.5 0 0 1 13.5 17.5 V 20.5";
     public pure function tab(id: string) -> string {
         return id == "day" ? "\u{EB05}" : id == "notifications" ? "\u{EA8F}" : id == "music" ? "\u{EC4F}" : id == "lyrics" ? "\u{E8E4}" : id == "accounts" ? "\u{E716}" : id == "control" ? "\u{E9E9}" : "\u{E8D6}";
@@ -1960,8 +1971,9 @@ component DayPage inherits Rectangle {
 }
 
 // Prayer: the next prayer and the time left on the left; on the right the
-// day's marks and the five prayers evenly along a line from Subuh to Isya,
-// the part already gone filled, now marked above it, the next one a green ring.
+// day's marks and the five prayers on a rolling line, the current one always
+// in the middle, the part already gone filled, now marked above it between
+// the current and the next (a green ring).
 component PrayerPage inherits Rectangle {
     in property <PrayerView> p;
     out property <color> green: Mini.accent;
@@ -2024,30 +2036,50 @@ component PrayerPage inherits Rectangle {
             font-size: 11px;
             font-weight: 600;
         }
-        // The line, filled as far as now.
+        // The line rolls past both ends, fading out (square bars, so the
+        // gradient is drawn), filled as far as now.
+        property <color> rest: Mini.wash.with-alpha(min(1, 0.149 * Mini.wk));
+        property <color> gone: root.green.with-alpha(0.75);
+        // (Two-stop gradients only: a middle stop leaves a seam in the
+        // software renderer.) Now is never left of the middle.
+        property <length> fade: 64px;
         Rectangle {
-            x: root.p.track-from;
+            x: root.p.now-x;
             y: root.track-y - 1.5px;
-            width: root.p.track-to - root.p.track-from;
+            width: max(0px, root.p.track-to - fade - root.p.now-x);
             height: 3px;
-            border-radius: 1.5px;
-            background: Mini.wash.with-alpha(min(1, 0.149 * Mini.wk));
+            background: rest;
+        }
+        Rectangle {
+            x: root.p.track-to - fade;
+            y: root.track-y - 1.5px;
+            width: fade;
+            height: 3px;
+            background: @linear-gradient(90deg, rest 0%, rest.with-alpha(0) 100%);
         }
         Rectangle {
             x: root.p.track-from;
             y: root.track-y - 1.5px;
-            width: max(3px, root.p.now-x - root.p.track-from);
+            width: fade;
             height: 3px;
-            border-radius: 1.5px;
-            background: root.green.with-alpha(0.75);
+            background: @linear-gradient(90deg, gone.with-alpha(0) 0%, gone 100%);
+        }
+        Rectangle {
+            x: root.p.track-from + fade;
+            y: root.track-y - 1.5px;
+            width: max(0px, root.p.now-x - root.p.track-from - fade);
+            height: 3px;
+            background: gone;
         }
         for m in root.p.marks : Rectangle {
             x: 0;
             y: 0;
             width: parent.width;
             height: parent.height;
+            // The outer two step back a little.
+            opacity: abs(m.dot-x - root.col-w / 2) > 150px ? 0.6 : 1;
             Rectangle {
-                property <length> size: m.next ? 13px : 9px;
+                property <length> size: m.next ? 13px : m.current ? 11px : 9px;
                 x: m.dot-x - self.size / 2;
                 y: root.track-y - self.size / 2;
                 width: self.size;
@@ -2057,16 +2089,31 @@ component PrayerPage inherits Rectangle {
                 border-width: m.next ? 2px : 0px;
                 border-color: root.green;
             }
-            Text {
+            HorizontalLayout {
                 x: m.dot-x - self.width / 2;
                 y: root.track-y + 11px;
-                width: 56px;
+                width: 84px;
                 height: 15px;
-                text: m.name;
-                color: m.next ? root.green : m.past ? Mini.label : Mini.text-2;
-                font-size: 11.5px;
-                font-weight: m.next ? 700 : 600;
-                horizontal-alignment: center;
+                alignment: center;
+                spacing: 4px;
+                Path {
+                    width: 12px;
+                    height: 12px;
+                    y: 1.5px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    stroke-width: 1.6px;
+                    stroke: m.next ? root.green : m.current ? Mini.ink : m.past ? Mini.label : Mini.text-2;
+                    commands: m.icon == "dawn" ? Glyphs.dawn : m.icon == "noon" ? Glyphs.noon
+                        : m.icon == "afternoon" ? Glyphs.afternoon : m.icon == "dusk" ? Glyphs.dusk : Glyphs.night;
+                }
+                Text {
+                    text: m.name;
+                    color: m.next ? root.green : m.current ? Mini.ink : m.past ? Mini.label : Mini.text-2;
+                    font-size: 11.5px;
+                    font-weight: m.next || m.current ? 700 : 600;
+                    vertical-alignment: center;
+                }
             }
             Text {
                 x: m.dot-x - self.width / 2;

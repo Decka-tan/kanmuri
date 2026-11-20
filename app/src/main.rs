@@ -119,11 +119,16 @@ const ACCOUNT_SPACING: f32 = 8.0;
 const USAGE_ROW_H: f32 = 28.0;
 const USAGE_NOTE_LINE_H: f32 = 13.0;
 const USAGE_GAP: f32 = 5.0;
-/// Prayer: the timeline's width (the right column) and the room at its
-/// ends: half a label (wide enough for "Maghrib" at 11.5 px), so the end
-/// labels sit right under their dots too.
+/// The open Accounts page reads its usage again this often (the network is
+/// still asked at most every five minutes per account, usage.rs).
+const USAGE_SWEEP_S: i64 = 5 * 60;
+/// A Claude Code session not heard from this long no longer lights its account.
+const CLAUDE_SESSION_QUIET_MS: u64 = 30 * 60 * 1000;
+/// Prayer: the timeline's width (the right column) and the room between two
+/// prayers' dots. The line rolls: the current prayer sits in the middle, the
+/// two before it on the left and the two after on the right, so all five show.
 const PRAYER_TRACK_W: f32 = 420.0;
-const PRAYER_TRACK_INSET: f32 = 28.0;
+const PRAYER_STEP: f32 = 92.0;
 /// A prayer pop-up still comes this many minutes late (the PC was asleep
 /// at the time); later than that it is skipped.
 const PRAYER_LATE_MIN: u32 = 5;
@@ -229,6 +234,12 @@ struct State {
     account_hint: (String, String),
     /// The Accounts page was open at the last refresh (its usage is read when it opens).
     accounts_open: bool,
+    /// When the usage was last read for the open Accounts page (unix s): read
+    /// again every USAGE_SWEEP_S while it stays open, not only when it opens.
+    usage_swept: i64,
+    /// Claude Code sessions heard from: session id → (its config dir as
+    /// `accounts::norm_dir` writes it, last heard, ms).
+    claude_sessions: std::collections::HashMap<String, (String, u64)>,
     /// The Control page: what it shows, a line after a failed change, the
     /// page open at the last refresh, and the worker that reads and changes.
     control: control::Snapshot,
@@ -1161,10 +1172,13 @@ fn morph_to(ui: &Island, state: &mut State, target: (f32, f32)) {
 /// Shows what the arbiter and the modules say, sizes the island, sets the one timer.
 /// The Accounts tab: the Claude Desktop, Claude Code and Codex accounts, one column per app.
 /// Returns the page's height: the tallest column (its title, its chips stacked).
-fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[String]) -> f32 {
+fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[String], claude_in_use: &[String]) -> f32 {
     ui.set_account_hint_id(hint.0.as_str().into());
     ui.set_account_hint(hint.1.as_str().into());
-    let list = accounts::load();
+    let switched = accounts::load();
+    // A switch is done once saved (`switched`), even before a session runs on it.
+    let pending = if switched.iter().any(|a| a.id == pending && a.active) { "" } else { pending };
+    let list = accounts::with_claude_in_use(switched, claude_in_use);
     let mut groups: Vec<AccountGroup> = Vec::new();
     let mut tallest = 0.0f32;
     for (service, title) in accounts::SERVICES.iter().filter(|(s, _)| !hidden.iter().any(|h| h == s)) {
@@ -1203,7 +1217,6 @@ fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[S
         tallest = tallest.max(h);
         groups.push(AccountGroup { title: (*title).into(), accounts: ModelRc::new(VecModel::from(rows)) });
     }
-    let pending = if list.iter().any(|a| a.id == pending && a.active) { "" } else { pending };
     ui.set_account_pending(pending.into());
     if groups.is_empty() {
         ui.set_account_note("No accounts set up yet".into());
@@ -1560,11 +1573,16 @@ fn refresh_now(ui: &Island) {
         let shelf_rows: Vec<ShelfRow> = state.data.shelf.iter().map(|f| ShelfRow { name: f.name().into(), detail: f.detail().into() }).collect();
         ui.set_shelf(ModelRc::new(VecModel::from(shelf_rows)));
         let accounts_open = state.mode == Mode::Expanded && state.active_tab == "accounts";
-        if accounts_open && !state.accounts_open {
+        let unix = usage::now_s();
+        if accounts_open && (!state.accounts_open || unix - state.usage_swept >= USAGE_SWEEP_S) {
+            state.usage_swept = unix;
             accounts_opened(ui);
         }
         state.accounts_open = accounts_open;
-        let accounts_h = if state.active_tab == "accounts" { set_accounts(ui, &state.account_pending, &state.account_hint, &state.settings.general.accounts_hidden) } else { 0.0 };
+        // Sessions quiet for half an hour are taken as gone (a closed terminal sends no SessionEnd).
+        state.claude_sessions.retain(|_, (_, at)| now.saturating_sub(*at) < CLAUDE_SESSION_QUIET_MS);
+        let in_use: Vec<String> = state.claude_sessions.values().map(|(d, _)| d.clone()).collect();
+        let accounts_h = if state.active_tab == "accounts" { set_accounts(ui, &state.account_pending, &state.account_hint, &state.settings.general.accounts_hidden, &in_use) } else { 0.0 };
         // Control: read again each time the page opens (and after each change).
         let control_open = state.mode == Mode::Expanded && state.active_tab == "control";
         if control_open && !state.control_open {
@@ -1937,6 +1955,16 @@ fn end_prefix(state: &mut State, prefix: &str, now: u64) {
 }
 
 fn on_claude(state: &mut State, event: &str, payload: &serde_json::Value, reply: Option<island_webhook::Reply>, now: u64) {
+    // Which account this session runs on (the hook adds its CLAUDE_CONFIG_DIR):
+    // the Accounts tab lights that one, not the one new terminals will get.
+    if let Some(dir) = payload.get("kanmuri_config_dir").and_then(|d| d.as_str()) {
+        let session = claude::session(payload).to_string();
+        if event == "SessionEnd" {
+            state.claude_sessions.remove(&session);
+        } else {
+            state.claude_sessions.insert(session, (accounts::norm_dir(dir), now));
+        }
+    }
     // Module off: no answer, so Claude Code asks in its terminal.
     if !state.settings.is_on("claude") {
         return;
@@ -2953,24 +2981,26 @@ fn prayer_tick(state: &mut State, now: u64) {
     upsert_json(state, serde_json::json!({ "id": "prayer:remind", "source": "icon:prayer", "kind": "alert", "title": title }), now);
 }
 
-/// Where a minute of the day falls on the timeline, 0..1: the five
-/// prayers evenly spaced (0, 1/4 .. 1), and a time between two of them in
-/// between their dots by how much of that stretch has gone; before the
-/// first at the start, after the last at the end.
-fn timeline_at(times: &[u32], minute: f32) -> f32 {
-    let n = times.len();
-    if n < 2 {
-        return 0.0;
+/// The current prayer on a run of prayers in time order (minutes from
+/// today's midnight, so yesterday's are negative and tomorrow's past 1440):
+/// its index (the last one already begun) and how far now is toward the
+/// next one, 0..1.
+fn prayer_roll(times: &[i64], minute: f32) -> (usize, f32) {
+    let c = times.iter().rposition(|&t| t as f32 <= minute).unwrap_or(0);
+    let Some(&b) = times.get(c + 1) else { return (c, 0.0) };
+    let a = times[c] as f32;
+    (c, ((minute - a) / (b as f32 - a).max(1.0)).clamp(0.0, 1.0))
+}
+
+/// The prayer's picture on the line: dawn, noon, afternoon, dusk, night.
+fn prayer_icon(w: prayer::Which) -> &'static str {
+    match w {
+        prayer::Which::Subuh => "dawn",
+        prayer::Which::Dzuhur => "noon",
+        prayer::Which::Ashar => "afternoon",
+        prayer::Which::Maghrib => "dusk",
+        _ => "night",
     }
-    let step = 1.0 / (n - 1) as f32;
-    for (i, w) in times.windows(2).enumerate() {
-        let (a, b) = (w[0] as f32, w[1] as f32);
-        if minute < b {
-            let part = ((minute - a) / (b - a).max(1.0)).clamp(0.0, 1.0);
-            return (i as f32 + part) * step;
-        }
-    }
-    1.0
 }
 
 /// The Prayer page: the next prayer and how long until it, the day's marks
@@ -2990,17 +3020,33 @@ fn prayer_view(cache: &mut Option<(String, prayer::Day)>, settings: &Settings) -
     };
     let left = next_s - secs;
     let (deg, point) = prayer::qibla(lat, lon);
-    let times: Vec<u32> = five.iter().map(|p| p.1).collect();
-    let usable = PRAYER_TRACK_W - 2.0 * PRAYER_TRACK_INSET;
-    let x_of = |min: f32| PRAYER_TRACK_INSET + timeline_at(&times, min) * usable;
-    let marks: Vec<PrayerMark> = five
-        .iter()
-        .map(|&(w, at)| PrayerMark {
-            name: w.name().into(),
-            time: prayer::hh_mm(at).into(),
-            dot_x: x_of(at as f32),
-            past: at * 60 <= secs,
-            next: w == next,
+    // Yesterday's, today's and tomorrow's prayers in a row, so the line can
+    // roll past midnight both ways.
+    let tz = local_time::utc_offset_hours();
+    let other = |n: i64| {
+        let (oy, om, od) = local_time::add_days(y, m, d, n);
+        prayer::day(oy, om, od, lat, lon, tz).prayers()
+    };
+    let run: Vec<(prayer::Which, i64)> = [(other(-1), -1440i64), (five.clone(), 0), (other(1), 1440)]
+        .into_iter()
+        .flat_map(|(ps, off)| ps.into_iter().map(move |(w, at)| (w, at as i64 + off)))
+        .collect();
+    let times: Vec<i64> = run.iter().map(|p| p.1).collect();
+    let (cur, part) = prayer_roll(&times, secs as f32 / 60.0);
+    let mid = PRAYER_TRACK_W / 2.0;
+    let marks: Vec<PrayerMark> = (-2i64..=2)
+        .filter_map(|slot| {
+            let i = cur as i64 + slot;
+            let &(w, at) = run.get(usize::try_from(i).ok()?)?;
+            Some(PrayerMark {
+                name: w.name().into(),
+                time: prayer::hh_mm(at.rem_euclid(1440) as u32).into(),
+                icon: prayer_icon(w).into(),
+                dot_x: mid + slot as f32 * PRAYER_STEP,
+                past: slot <= 0,
+                current: slot == 0,
+                next: slot == 1,
+            })
         })
         .collect();
     PrayerView {
@@ -3015,9 +3061,9 @@ fn prayer_view(cache: &mut Option<(String, prayer::Day)>, settings: &Settings) -
         )
         .into(),
         now_text: prayer::hh_mm(secs / 60).into(),
-        now_x: x_of(secs as f32 / 60.0),
-        track_from: PRAYER_TRACK_INSET,
-        track_to: PRAYER_TRACK_W - PRAYER_TRACK_INSET,
+        now_x: mid + part * PRAYER_STEP,
+        track_from: 0.0,
+        track_to: PRAYER_TRACK_W,
         marks: ModelRc::new(VecModel::from(marks)),
     }
 }
@@ -4625,6 +4671,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             account_pending: String::new(),
             account_hint: (String::new(), String::new()),
             accounts_open: false,
+            usage_swept: 0,
+            claude_sessions: Default::default(),
             control: control::Snapshot::default(),
             control_note: String::new(),
             control_open: false,
@@ -5763,18 +5811,23 @@ mod prayer_tests {
     }
 
     #[test]
-    fn prayers_evenly_spaced_now_in_between() {
-        // Subuh 04:04, Dzuhur 11:40, Ashar 15:02, Maghrib 17:52, Isya 19:05.
-        let t = [244, 700, 902, 1072, 1145];
-        let at: Vec<f32> = t.iter().map(|&m| timeline_at(&t, m as f32)).collect();
-        assert_eq!(at, vec![0.0, 0.25, 0.5, 0.75, 1.0]);
-        assert_eq!(timeline_at(&t, 60.0), 0.0, "before Subuh: the start");
-        assert_eq!(timeline_at(&t, 1230.0), 1.0, "after Isya: the end");
-        // 16:27, halfway from Ashar to Maghrib.
-        assert!((timeline_at(&t, 987.0) - 0.625).abs() < 1e-6);
-        // 11:47: just past Dzuhur.
-        let x = timeline_at(&t, 707.0);
-        assert!(x > 0.25 && x < 0.27, "{x}");
+    fn prayer_line_rolls_around_the_current_one() {
+        // Yesterday's Isya, today's five (Subuh 04:04 .. Isya 19:05), tomorrow's Subuh.
+        let t = [1145 - 1440, 244, 700, 902, 1072, 1145, 244 + 1440];
+        // 16:27, halfway from Ashar to Maghrib: Ashar is current.
+        let (c, part) = prayer_roll(&t, 987.0);
+        assert_eq!(c, 3);
+        assert!((part - 0.5).abs() < 1e-6, "{part}");
+        // 01:00: still yesterday's Isya, part of the way to Subuh.
+        let (c, part) = prayer_roll(&t, 60.0);
+        assert_eq!(c, 0);
+        assert!(part > 0.6 && part < 0.7, "{part}");
+        // 23:53: today's Isya, most of the way to tomorrow's Subuh.
+        let (c, part) = prayer_roll(&t, 1433.0);
+        assert_eq!(c, 5);
+        assert!(part > 0.5 && part < 0.6, "{part}");
+        // Right on Dzuhur: Dzuhur begins.
+        assert_eq!(prayer_roll(&t, 700.0), (2, 0.0));
     }
 
     #[test]

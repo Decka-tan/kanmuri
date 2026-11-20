@@ -89,6 +89,28 @@ pub fn parse(bytes: &[u8]) -> Vec<Account> {
         .collect()
 }
 
+/// A Claude Code config dir as one key: lower case, no trailing slash, and
+/// the default (%USERPROFILE%\.claude, or no CLAUDE_CONFIG_DIR at all) as "".
+pub fn norm_dir(dir: &str) -> String {
+    let d = dir.trim().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    let default = home().join(".claude").to_string_lossy().trim_end_matches('\\').to_lowercase();
+    if d == default { String::new() } else { d }
+}
+
+/// Claude Code's lit account is the one running sessions use (`in_use`,
+/// their dirs as `norm_dir` writes them), not the one the last switch left
+/// for new terminals: a terminal opened before a switch stays on the old
+/// account. With no session heard from, the switch's choice stands.
+pub fn with_claude_in_use(mut list: Vec<Account>, in_use: &[String]) -> Vec<Account> {
+    if in_use.is_empty() {
+        return list;
+    }
+    for a in list.iter_mut().filter(|a| a.service == "claude") {
+        a.active = in_use.contains(&norm_dir(&a.dir));
+    }
+    list
+}
+
 /// A Claude Desktop switch restarts Claude: the island asks for a second click first.
 /// Switching restarts Claude Desktop: the first click asks. The line to ask with, or None.
 pub fn needs_confirm(id: &str) -> Option<&'static str> {
@@ -935,6 +957,22 @@ mod tests {
     #[test]
     fn base64url_reads_jwt_payloads() {
         assert_eq!(base64url("eyJlbWFpbCI6ImFAeC5jb20ifQ").unwrap(), br#"{"email":"a@x.com"}"#);
+    }
+
+    #[test]
+    fn running_sessions_light_their_account() {
+        let default = home().join(".claude").to_string_lossy().into_owned();
+        let list = vec![
+            Account { id: "claude-default".into(), service: "claude".into(), name: "Partner".into(), active: false, dir: default.clone() },
+            Account { id: "claude-team".into(), service: "claude".into(), name: "Startup".into(), active: true, dir: r"C:\X\.accountdeck\claude\team".into() },
+        ];
+        // A terminal from before the switch: no CLAUDE_CONFIG_DIR, the default.
+        let lit = with_claude_in_use(list.clone(), &[norm_dir("")]);
+        assert!(lit[0].active && !lit[1].active);
+        let lit = with_claude_in_use(list.clone(), &[norm_dir(r"c:\x\.accountdeck\claude\team\")]);
+        assert!(!lit[0].active && lit[1].active);
+        assert_eq!(with_claude_in_use(list.clone(), &[]), list, "no session heard: the switch stands");
+        assert_eq!(norm_dir(&format!("{default}\\")), "");
     }
 
     #[test]

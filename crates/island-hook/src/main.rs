@@ -71,6 +71,29 @@ fn decision_json(decision: &str) -> Option<String> {
     Some(format!(r#"{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{behavior}}}}}"#))
 }
 
+/// The event's JSON object with `"kanmuri_config_dir"` added: the session's
+/// CLAUDE_CONFIG_DIR ("" for the default), so the island knows which account
+/// this session runs on. Anything but an object passes unchanged.
+fn with_config_dir(body: &[u8], dir: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    let t = text.trim_end();
+    if !t.trim_start().starts_with('{') || !t.ends_with('}') {
+        return body.to_vec();
+    }
+    let mut esc = String::new();
+    for c in dir.chars() {
+        match c {
+            '"' => esc.push_str("\\\""),
+            '\\' => esc.push_str("\\\\"),
+            c if (c as u32) < 0x20 => esc.push_str(&format!("\\u{:04x}", c as u32)),
+            c => esc.push(c),
+        }
+    }
+    let inner = &t[..t.len() - 1];
+    let comma = if inner.trim_start().trim_start_matches('{').trim().is_empty() { "" } else { "," };
+    format!("{inner}{comma}\"kanmuri_config_dir\":\"{esc}\"}}").into_bytes()
+}
+
 /// An event name as Claude Code passes it: letters only.
 fn clean_event(arg: Option<String>) -> Option<String> {
     arg.filter(|e| !e.is_empty() && e.len() <= 64 && e.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -83,6 +106,8 @@ fn main() {
         return;
     }
     let Some(token) = token() else { return };
+    let dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+    let body = with_config_dir(&body, &dir);
     let asks = event == "PermissionRequest";
     let answer = post(&event, &body, &token, if asks { DECISION } else { QUICK });
     if asks {
@@ -111,6 +136,14 @@ mod tests {
             Some(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{"questions":[],"answers":{"Which?":"A"}}}}}"#)
         );
         assert_eq!(decision_json("input:not json"), None);
+    }
+
+    #[test]
+    fn the_config_dir_rides_along() {
+        let out = with_config_dir(br#"{"session_id":"s1"}"#, r#"C:\Users\a\.accountdeck\claude\team"#);
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"session_id":"s1","kanmuri_config_dir":"C:\\Users\\a\\.accountdeck\\claude\\team"}"#);
+        assert_eq!(String::from_utf8(with_config_dir(b"{}\n", "")).unwrap(), r#"{"kanmuri_config_dir":""}"#);
+        assert_eq!(with_config_dir(b"[1]", "x"), b"[1]".to_vec(), "not an object: unchanged");
     }
 
     #[test]
