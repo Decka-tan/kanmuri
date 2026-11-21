@@ -1426,10 +1426,17 @@ component NotifPage inherits Rectangle {
     }
     // A row shown open without the pointer (KANMURI_DEMO_NOTIF_OPEN, snapshots).
     in property <int> demo-open: -1;
+    // The open row and how much taller it is: the rows under it in its
+    // column move down by that much instead of being covered (the owner,
+    // 21 Nov 2026: covered rows "nabrak").
+    property <int> open-i: -1;
+    property <length> open-grow: 0px;
+    // The open row's column moves up by as much as it would pass the page's bottom.
+    property <length> open-base-y: root.grid-y + floor(root.open-i / root.cols) * 50px;
+    property <length> excess: root.open-i < 0 ? 0px : max(0px, root.open-base-y + 48px + root.open-grow - root.height);
     for n[i] in root.items : Rectangle {
-        visible: i < 6;
         // Under the pointer a row opens up like an iPhone notification (the
-        // owner, 21 Nov 2026): the whole message, over the rows around it.
+        // owner, 21 Nov 2026): the whole message, pushing the rows under it down.
         property <bool> open: row.has-hover || i == root.demo-open;
         property <length> base-y: root.grid-y + floor(i / root.cols) * 50px;
         property <length> body-w: self.width - 50px - 12px;
@@ -1437,14 +1444,36 @@ component NotifPage inherits Rectangle {
         property <length> full-h: min(5 * 16px, measure.preferred-height);
         property <length> open-h: max(48px, 8px + 17px + 3px + self.full-h + 10px);
         property <length> grow: self.open ? self.open-h - 48px : 0px;
+        // In the open row's column: rows under it move down, the column up by the excess.
+        property <bool> same-col: root.open-i >= 0 && mod(i, root.cols) == mod(root.open-i, root.cols);
+        property <length> shift: !self.same-col ? 0px : (i > root.open-i ? root.open-grow : 0px) - root.excess;
+        // A row pushed past the page's top or bottom fades out.
+        property <bool> inside: self.base-y + self.shift >= root.grid-y - 1px && self.base-y + self.shift + 48px + self.grow <= root.height + 1px;
+        changed open => {
+            if self.open {
+                root.open-i = i;
+                root.open-grow = self.open-h - 48px;
+            } else if root.open-i == i {
+                root.open-i = -1;
+                root.open-grow = 0px;
+            }
+        }
+        init => {
+            if self.open {
+                root.open-i = i;
+                root.open-grow = self.open-h - 48px;
+            }
+        }
+        visible: i < 6;
+        opacity: self.inside ? 1 : 0;
+        animate opacity { duration: 160ms; }
         x: mod(i, root.cols) * (root.col-w + 10px);
-        // Opens downward, moved up only as far as it would pass the page's bottom.
-        y: max(root.grid-y, self.base-y - max(0px, self.base-y + 48px + self.grow - root.height));
+        y: self.base-y + self.shift;
         width: root.col-w;
         height: 48px + self.grow;
         z: self.open ? 10 : 0;
         animate height, y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-        // Open, it covers its neighbours: a solid body under the tint.
+        // Open: a solid body under the tint.
         Rectangle {
             width: parent.width;
             height: parent.height;
@@ -1492,7 +1521,7 @@ component NotifPage inherits Rectangle {
             vertical-alignment: center;
             visible: !open;
         }
-        row := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(n.index); } }
+        row := TouchArea { enabled: inside || open; mouse-cursor: pointer; clicked => { root.clicked(n.index); } }
     }
 }
 
