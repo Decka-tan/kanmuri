@@ -404,7 +404,7 @@ fn take_drops() {
 /// went (screen off after idle, a dock, a resolution change), a wake from
 /// sleep, or Kanmuri started again while running.
 fn recover_island(ui: &Island) {
-    place(ui);
+    place_until_there(ui, 0);
     if let Some(hwnd) = island_hwnd(ui) {
         popup_style(hwnd);
     }
@@ -882,7 +882,15 @@ fn auto_screen_check_now() {
 /// Puts the (fixed-size) window at the top centre of its monitor: the screen
 /// picked in Settings when it is connected, else the one it is on or the main one.
 fn place(ui: &Island) {
+    place_now(ui);
+}
+
+/// Puts the island top centre of its screen. True once it is there: false
+/// while the native window or the screens aren't known yet (just after a
+/// sign-in, the PC busy), or Windows hasn't moved it yet.
+fn place_now(ui: &Island) -> bool {
     ui.window().set_size(LogicalSize::new(WINDOW.0, WINDOW.1));
+    let mut target: Option<(i32, i32)> = None;
     let at = AUTO_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let want = if at.is_empty() { SCREEN.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { at };
     ui.window().with_winit_window(|win: &winit::window::Window| {
@@ -895,6 +903,32 @@ fn place(ui: &Island) {
             let mw = monitor.size().width as f64;
             let x = monitor.position().x as f64 + (mw - WINDOW.0 as f64 * scale) / 2.0;
             ui.window().set_position(PhysicalPosition::new(x.round() as i32, monitor.position().y));
+            target = Some((x.round() as i32, monitor.position().y));
+        }
+    });
+    let Some(want) = target else { return false };
+    let now = ui.window().position();
+    (now.x - want.0).abs() <= 1 && (now.y - want.1).abs() <= 1
+}
+
+/// At start: places the island until it is really there (every 250 ms, up to
+/// 15 s). One try 80 ms after start once left it where Windows put it
+/// (76,76) after a sign-in.
+fn place_until_there(ui: &Island, tries: u32) {
+    if place_now(ui) {
+        if tries > 0 {
+            store::log(&format!("island: placed after {} tries", tries + 1));
+        }
+        return;
+    }
+    if tries >= 60 {
+        store::log("island: couldn't place it top centre after 15 s");
+        return;
+    }
+    let weak = ui.as_weak();
+    Timer::single_shot(std::time::Duration::from_millis(250), move || {
+        if let Some(ui) = weak.upgrade() {
+            place_until_there(&ui, tries + 1);
         }
     });
 }
@@ -5886,7 +5920,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings_at_start = std::env::var_os("KANMURI_SETTINGS").is_some();
     Timer::single_shot(std::time::Duration::from_millis(80), move || {
         if let Some(ui) = weak.upgrade() {
-            place(&ui);
+            place_until_there(&ui, 0);
             // Before the first morph: the island is a popup from the start.
             if let Some(hwnd) = island_hwnd(&ui) {
                 popup_style(hwnd);
