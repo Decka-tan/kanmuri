@@ -406,6 +406,66 @@ fn read_codex(home: &Path) -> Option<Usage> {
     Some(u)
 }
 
+/// `agy usage --json` output → windows (Gemini 5-hour, Gemini weekly, Claude/GPT weekly).
+pub fn parse_antigravity_usage(v: &Value) -> Vec<Window> {
+    let Some(groups) = v.get("command").and_then(|c| c.get("data")).and_then(|d| d.get("groups")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(u8, Window)> = Vec::new();
+    for g in groups {
+        let gname = g.get("name").and_then(Value::as_str).unwrap_or("");
+        let is_gemini = gname.to_ascii_lowercase().contains("gemini");
+        let Some(buckets) = g.get("buckets").and_then(Value::as_array) else { continue };
+        for b in buckets {
+            let Some(rem) = b.get("remaining_fraction").and_then(Value::as_f64) else { continue };
+            let win = b.get("window").and_then(Value::as_str).unwrap_or("");
+            let (rank, label) = match (is_gemini, win) {
+                (true, "5h") => (0, "5-hour".to_string()),
+                (true, "weekly") => (1, "Week · Gemini".to_string()),
+                (false, "weekly") => (2, "Week · Claude/GPT".to_string()),
+                (false, "5h") => (3, "5-hour · Claude/GPT".to_string()),
+                _ => (4, format!("{gname} · {win}")),
+            };
+            let used = ((1.0 - rem) * 100.0).clamp(0.0, 100.0) as f32;
+            let resets_at = b.get("reset_time").and_then(Value::as_str).and_then(parse_iso).filter(|&t| t > 0);
+            items.push((rank, Window { label, used, resets_at }));
+        }
+    }
+    items.sort_by_key(|(r, _)| *r);
+    items.into_iter().map(|(_, w)| w).collect()
+}
+
+fn agy_exe() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join("agy").join("bin").join("agy.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    let home_bin = home().join(".local").join("bin").join("agy.exe");
+    if home_bin.is_file() {
+        return home_bin;
+    }
+    PathBuf::from("agy")
+}
+
+/// Asks `agy usage --json` for the active Antigravity account's quota (no console window).
+fn fetch_antigravity() -> Result<Vec<Window>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(agy_exe())
+        .args(["usage", "--json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("agy failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("agy exited {}", out.status));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "agy output not JSON".to_string())?;
+    let w = parse_antigravity_usage(&v);
+    if w.is_empty() { Err("agy returned no quota buckets".into()) } else { Ok(w) }
+}
+
 /// A Claude Code account's uuid, from `oauthAccount` in its `.claude.json`:
 /// inside the config dir, or, for the default one (%USERPROFILE%\.claude),
 /// next to it (%USERPROFILE%\.claude.json; the one inside has no account).
@@ -728,6 +788,27 @@ pub fn sweep(accounts: &[Account], online: bool) {
                     with_store(|s| s.usage.insert(a.id.clone(), u));
                 }
             }
+            "antigravity" => {
+                if online && a.active {
+                    let (due, mut usage) = with_store(|s| {
+                        let u = s.usage.get(&a.id).cloned().unwrap_or_default();
+                        let asked = s.asked.get(&a.id).copied().unwrap_or(0);
+                        (now - u.updated >= FETCH_EVERY_S && now - asked >= FETCH_EVERY_S, u)
+                    });
+                    if due {
+                        with_store(|s| s.asked.insert(a.id.clone(), now));
+                        match fetch_antigravity() {
+                            Ok(windows) => {
+                                usage.windows = windows;
+                                usage.updated = now;
+                                changed = true;
+                                with_store(|s| s.usage.insert(a.id.clone(), usage));
+                            }
+                            Err(e) => crate::store::log(&format!("usage: {} {e}", a.id)),
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -744,9 +825,11 @@ pub fn sweep(accounts: &[Account], online: bool) {
     }
 }
 
-/// Keeps the Claude Code usage (no tokens; Codex is read from its logs each time).
+/// Keeps Claude Code and Antigravity usage (no tokens; Codex is read from its logs each time).
 fn save() {
-    let map: HashMap<String, Usage> = with_store(|s| s.usage.iter().filter(|(id, _)| s.expired.contains_key(*id)).map(|(k, v)| (k.clone(), v.clone())).collect());
+    let map: HashMap<String, Usage> = with_store(|s| {
+        s.usage.iter().filter(|(id, _)| s.expired.contains_key(*id) || id.starts_with("antigravity-")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    });
     let dir = crate::store::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let tmp = dir.join(format!("usage.json.{}.tmp", std::process::id()));
@@ -1016,5 +1099,32 @@ mod tests {
         // Once cached windows exist, the bars stay shown without the empty-state rate-limit note.
         let u2 = Usage { windows: win(), updated: 1000, ..u };
         assert_eq!(make_view(&u2, false, false, 1000 + 60, 0).note, "");
+    }
+
+    #[test]
+    fn antigravity_usage_parses_agy_json() {
+        let v: Value = serde_json::from_str(
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7047,"reset_time":"2026-12-13T04:38:04Z"},
+                    {"id":"gemini-5h","window":"5h","remaining_fraction":0.126,"reset_time":"2026-12-07T11:56:40Z"}
+                ]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+                    {"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}
+                ]}
+            ]}}}"#,
+        )
+        .unwrap();
+        let w = parse_antigravity_usage(&v);
+        assert_eq!(w.len(), 4);
+        assert_eq!(w[0].label, "5-hour");
+        assert!((w[0].used - 87.4).abs() < 0.1);
+        assert_eq!(w[0].resets_at, parse_iso("2026-12-07T11:56:40Z"));
+        assert_eq!(w[1].label, "Week · Gemini");
+        assert!((w[1].used - 29.53).abs() < 0.1);
+        assert_eq!(w[2].label, "Week · Claude/GPT");
+        assert_eq!(w[2].used, 0.0);
+        assert_eq!(w[2].resets_at, None, "epoch 0 means no active reset");
     }
 }
