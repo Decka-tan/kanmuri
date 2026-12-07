@@ -68,6 +68,10 @@ pub struct Usage {
     /// not from `.claude.json` (which Claude Desktop may have overwritten).
     /// False in a usage.json written before, so it is asked once.
     pub profile_verified: bool,
+    /// Unix seconds until which `/api/oauth/usage` must not be asked again
+    /// (from Anthropic's `Retry-After` header on HTTP 429). Persisted so
+    /// restarts don't keep hammering a rate-limited account.
+    pub retry_after: i64,
 }
 
 #[derive(Default)]
@@ -163,8 +167,17 @@ fn make_view(u: &Usage, expired: bool, codex: bool, now: i64, offset: i64) -> Vi
     if expired && !codex {
         let hint = if u.windows.is_empty() { "Open Claude Code to see usage" } else { "Open Claude Code to refresh" };
         note = if note.is_empty() { hint.to_string() } else { format!("{note}\n{hint}") };
+    } else if !codex && u.retry_after > now && u.windows.is_empty() {
+        let wait = wait_label(u.retry_after - now);
+        let hint = format!("Rate limited · retry in {wait}");
+        note = if note.is_empty() { hint } else { format!("{note}\n{hint}") };
     }
     View { plan: u.plan.clone(), rows, note }
+}
+
+fn wait_label(secs: i64) -> String {
+    let m = ((secs.max(1) + 59) / 60).max(1);
+    if m < 60 { format!("{m} min") } else { format!("{} h {} min", m / 60, m % 60) }
 }
 
 fn row(w: &Window, now: i64, offset: i64) -> Row {
@@ -470,14 +483,29 @@ fn refresh(dir: &Path) -> Option<String> {
     Some(access)
 }
 
+#[derive(Debug, PartialEq)]
+enum FetchErr {
+    RateLimited(i64),
+    Other(String),
+}
+
+impl std::fmt::Display for FetchErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchErr::RateLimited(s) => write!(f, "HTTP 429 (retry after {s}s)"),
+            FetchErr::Other(e) => f.write_str(e),
+        }
+    }
+}
+
 /// GET the usage with the account's token. Errors never carry the token.
-fn fetch(token: &str) -> Result<Value, String> {
+fn fetch(token: &str) -> Result<Value, FetchErr> {
     get_json(USAGE_URL, token)
 }
 
 /// GET who the token belongs to: (account uuid, e-mail).
 fn fetch_profile(token: &str) -> Result<(String, String), String> {
-    let v = get_json(PROFILE_URL, token)?;
+    let v = get_json(PROFILE_URL, token).map_err(|e| e.to_string())?;
     parse_claude_profile(&v).ok_or_else(|| "profile without an account uuid".to_string())
 }
 
@@ -493,7 +521,7 @@ pub fn parse_claude_profile(v: &Value) -> Option<(String, String)> {
 }
 
 /// GET a JSON answer with an OAuth token. Errors never carry the token.
-fn get_json(url: &str, token: &str) -> Result<Value, String> {
+fn get_json(url: &str, token: &str) -> Result<Value, FetchErr> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent("kanmuri")
@@ -505,13 +533,23 @@ fn get_json(url: &str, token: &str) -> Result<Value, String> {
         .header("Authorization", &format!("Bearer {token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .call()
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| FetchErr::Other(format!("request failed: {e}")))?;
     let status = r.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
+    if status == 429 {
+        let secs = r
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(FETCH_EVERY_S)
+            .clamp(FETCH_EVERY_S, 24 * 3600);
+        return Err(FetchErr::RateLimited(secs));
     }
-    let body = r.body_mut().with_config().limit(256 * 1024).read_to_string().map_err(|e| format!("read failed: {e}"))?;
-    serde_json::from_str(&body).map_err(|_| "not JSON".to_string())
+    if !(200..300).contains(&status) {
+        return Err(FetchErr::Other(format!("HTTP {status}")));
+    }
+    let body = r.body_mut().with_config().limit(256 * 1024).read_to_string().map_err(|e| FetchErr::Other(format!("read failed: {e}")))?;
+    serde_json::from_str(&body).map_err(|_| FetchErr::Other("not JSON".to_string()))
 }
 
 fn dir_of(a: &Account) -> PathBuf {
@@ -622,11 +660,12 @@ pub fn sweep(accounts: &[Account], online: bool) {
                     let u = s.usage.get(&a.id).cloned().unwrap_or_default();
                     let asked = s.asked.get(&a.id).copied().unwrap_or(0);
                     let pasked = s.profile_asked.get(&a.id).copied().unwrap_or(0);
-                    (now - u.updated >= FETCH_EVERY_S && now - asked >= FETCH_EVERY_S, u, pasked)
+                    (now >= u.retry_after && now - u.updated >= FETCH_EVERY_S && now - asked >= FETCH_EVERY_S, u, pasked)
                 });
-                // Not verified yet: `.claude.json` stands in (another account
-                // there drops the numbers and asks again at once).
-                if settle_unverified(&mut usage, file_uuid.as_deref()) {
+                // Offline only: fall back to `.claude.json` for unverified slots.
+                // Online sweeps ask `/api/oauth/profile` first so a stale or
+                // restored `.claude.json` never wipes cached windows.
+                if !online && settle_unverified(&mut usage, file_uuid.as_deref()) {
                     with_store(|s| s.asked.remove(&a.id));
                     due = true;
                     changed = true;
@@ -657,19 +696,25 @@ pub fn sweep(accounts: &[Account], online: bool) {
                             changed |= r.changed;
                             if r.refetch {
                                 with_store(|s| s.asked.remove(&a.id));
-                                due = true;
+                                due = now >= usage.retry_after;
                             }
                         }
                         Err(e) => crate::store::log(&format!("usage: profile {} {e}", a.id)),
                     }
                 }
-                if online && due && !c.expired && !c.token.is_empty() {
+                if online && due && now >= usage.retry_after && !c.expired && !c.token.is_empty() {
                     with_store(|s| s.asked.insert(a.id.clone(), now));
                     match fetch(&c.token) {
                         Ok(v) => {
                             usage.windows = parse_claude_usage(&v);
                             usage.updated = now;
+                            usage.retry_after = 0;
                             changed = true;
+                        }
+                        Err(FetchErr::RateLimited(secs)) => {
+                            usage.retry_after = now + secs;
+                            changed = true;
+                            crate::store::log(&format!("usage: {} HTTP 429 (retry after {secs}s)", a.id));
                         }
                         Err(e) => crate::store::log(&format!("usage: {} {e}", a.id)),
                     }
@@ -852,7 +897,7 @@ mod tests {
 
     #[test]
     fn verified_profile_beats_a_clobbered_claude_json() {
-        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true };
+        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true, ..Usage::default() };
         assert!(!settle_unverified(&mut u, Some(STARTUP)), "Claude Desktop's account in .claude.json drops nothing");
         assert_eq!(u.account, PARTNER);
         assert_eq!(u.windows, win());
@@ -874,7 +919,7 @@ mod tests {
 
     #[test]
     fn a_verified_slot_signed_in_again_drops_its_numbers() {
-        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true };
+        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true, ..Usage::default() };
         assert_eq!(apply_profile(&mut u, STARTUP, "d@x.com"), ProfileApplied { changed: true, refetch: true });
         assert_eq!((u.account.as_str(), u.email.as_str(), u.profile_verified), (STARTUP, "d@x.com", true));
         assert!(u.windows.is_empty());
@@ -937,7 +982,7 @@ mod tests {
         let startup = claude_slot(&root, "t-claude-startup", STARTUP);
         let desk = desktop_slot(&root, "t-desktop-partner", PARTNER);
         with_store(|s| {
-            s.usage.insert(partner.id.clone(), Usage { plan: "Max 20x".into(), windows: win(), updated: now_s(), account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true });
+            s.usage.insert(partner.id.clone(), Usage { plan: "Max 20x".into(), windows: win(), updated: now_s(), account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true, ..Usage::default() });
         });
         let accounts = vec![partner.clone(), startup.clone(), desk.clone()];
         sweep(&accounts, false);
@@ -961,5 +1006,15 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rate_limited_empty_shows_retry_note() {
+        let u = Usage { plan: "Max 20x".into(), retry_after: 1000 + 45 * 60, ..Usage::default() };
+        let v = make_view(&u, false, false, 1000, 0);
+        assert_eq!(v.note, "Rate limited · retry in 45 min");
+        // Once cached windows exist, the bars stay shown without the empty-state rate-limit note.
+        let u2 = Usage { windows: win(), updated: 1000, ..u };
+        assert_eq!(make_view(&u2, false, false, 1000 + 60, 0).note, "");
     }
 }
