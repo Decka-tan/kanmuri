@@ -1114,7 +1114,53 @@ pub mod antigravity {
     }
 
     pub fn running() -> bool {
-        !main_pids(&processes()).is_empty()
+        !app_pids().is_empty()
+    }
+
+    /// The app's main processes, without the agy CLI's sidecars: those are
+    /// Antigravity.exe run as Node (`agy-node.cmd --import=… server.cjs`),
+    /// started by cmd.exe, windowless, and left behind when their CLI dies.
+    /// Counted as the app they kept "Add another…" waiting 15 s for a close
+    /// that never comes (7 Dec 2026, six orphans from 16:42).
+    fn app_pids() -> Vec<u32> {
+        main_pids(&processes()).into_iter().filter(|p| !command_line(*p).is_some_and(|c| is_node_run(&c))).collect()
+    }
+
+    /// Electron run as Node gets a script or Node's own flags; the app itself
+    /// gets neither.
+    pub fn is_node_run(cmd: &str) -> bool {
+        cmd.split_whitespace().skip(1).any(|a| {
+            let a = a.trim_matches('"').to_ascii_lowercase();
+            a.starts_with("--import=") || a.starts_with("--require") || [".js", ".cjs", ".mjs"].iter().any(|x| a.ends_with(x))
+        })
+    }
+
+    /// Another process's command line (ProcessCommandLineInformation, 8.1+).
+    fn command_line(pid: u32) -> Option<String> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationProcess(h: HANDLE, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut ret = 0u32;
+            let st = NtQueryInformationProcess(h, 60, buf.as_mut_ptr(), buf.len() as u32, &mut ret);
+            let _ = CloseHandle(h);
+            if st < 0 {
+                return None;
+            }
+            // UNICODE_STRING { u16 Length, u16 Max, pad, *u16 Buffer }, the text after it.
+            let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize / 2;
+            let ptr = usize::from_ne_bytes(buf[8..16].try_into().ok()?);
+            let off = ptr.checked_sub(buf.as_ptr() as usize)?;
+            if off + len * 2 > buf.len() {
+                return None;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len)))
+        }
     }
 
     fn exe_path(pid: u32) -> Option<PathBuf> {
@@ -1159,7 +1205,7 @@ pub mod antigravity {
     /// the main process) and waits up to 15 s; never forced, so unsaved work
     /// can ask first. The exe to open again; None when it wasn't running.
     fn close() -> Result<Option<PathBuf>, String> {
-        let mains = main_pids(&processes());
+        let mains = app_pids();
         if mains.is_empty() {
             return Ok(None);
         }
@@ -1288,6 +1334,14 @@ mod tests {
         ];
         assert_eq!(antigravity::main_pids(&procs), vec![10]);
         assert!(antigravity::main_pids(&procs[4..]).is_empty());
+    }
+
+    #[test]
+    fn antigravity_agy_sidecar_is_not_the_app() {
+        let side = r#""C:\Users\x\AppData\Local\Programs\antigravity\Antigravity.exe"  --import=file:///C:/Users/x/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js dist/server.cjs"#;
+        assert!(antigravity::is_node_run(side));
+        assert!(!antigravity::is_node_run(r#""C:\Users\x\AppData\Local\Programs\antigravity\Antigravity.exe""#));
+        assert!(!antigravity::is_node_run(r#""C:\a\Antigravity.exe" --disable-gpu C:\Codingers"#));
     }
 
     #[test]
@@ -1618,3 +1672,4 @@ pub fn chat_sessions_dir() -> Option<PathBuf> {
 pub fn desktop_config() -> PathBuf {
     desktop::support().join("claude_desktop_config.json")
 }
+
