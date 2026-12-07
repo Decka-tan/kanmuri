@@ -113,13 +113,16 @@ const ASK_ROWS_MAX: usize = 3;
 const ACCOUNT_PAD: f32 = 8.0;
 /// On a Claude Desktop chip after the first click: the switch restarts Claude.
 const ACCOUNT_TITLE_H: f32 = 20.0;
-const ACCOUNT_CHIP_H: f32 = 34.0;
+/// An account card (AccountBlock): padding, its name row, then the rings.
+const ACCOUNT_CARD_PAD: f32 = 6.0;
+const ACCOUNT_CHIP_H: f32 = 24.0;
 const ACCOUNT_SPACING: f32 = 8.0;
-/// Under a chip: its usage rows (label and resets, then the bar and "32% used")
-/// and a note line ("Updated 18 min ago"), $USAGE_GAP apart (AccountBlock).
-const USAGE_ROW_H: f32 = 28.0;
+/// Under a chip: its limits as one row of rings ("32%" inside, the name and
+/// when it resets under each) and a note ("Open Claude Code to refresh"),
+/// $USAGE_GAP apart (AccountBlock, UsageDonut).
+const USAGE_ROW_H: f32 = 60.0;
 const USAGE_NOTE_LINE_H: f32 = 13.0;
-const USAGE_GAP: f32 = 5.0;
+const USAGE_GAP: f32 = 4.0;
 /// The open Accounts page reads its usage again this often (the network is
 /// still asked at most every five minutes per account, usage.rs).
 const USAGE_SWEEP_S: i64 = 5 * 60;
@@ -1246,13 +1249,22 @@ fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[S
                 let v = usage::view(a);
                 let note_lines = if v.note.is_empty() { 0 } else { v.note.lines().count() };
                 h += ACCOUNT_SPACING
+                    + 2.0 * ACCOUNT_CARD_PAD
                     + ACCOUNT_CHIP_H
-                    + v.rows.len() as f32 * (USAGE_GAP + USAGE_ROW_H)
+                    + if v.rows.is_empty() { 0.0 } else { USAGE_GAP + USAGE_ROW_H }
                     + if note_lines > 0 { USAGE_GAP + note_lines as f32 * USAGE_NOTE_LINE_H } else { 0.0 };
                 let windows: Vec<UsageRow> = v
                     .rows
                     .iter()
-                    .map(|r| UsageRow { label: r.label.as_str().into(), used: r.used, used_text: r.used_text.as_str().into(), resets: r.resets.as_str().into() })
+                    .map(|r| UsageRow {
+                        // "Gemini", not "Week · Gemini": a ring is narrow, and
+                        // its reset ("Fri 23:59") already says it is the week's.
+                        label: r.label.strip_prefix("Week · ").unwrap_or(&r.label).into(),
+                        used: r.used,
+                        // "32%", "Sun 11:38": the row says what they are.
+                        used_text: r.used_text.trim_end_matches(" used").into(),
+                        resets: r.resets.strip_prefix("resets ").unwrap_or(&r.resets).into(),
+                    })
                     .collect();
                 AccountRow {
                     id: a.id.as_str().into(),

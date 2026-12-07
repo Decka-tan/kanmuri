@@ -36,8 +36,6 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// The network is asked about an account at most this often.
 const FETCH_EVERY_S: i64 = 5 * 60;
-/// Usage older than this says how old it is.
-const STALE_S: i64 = 5 * 60;
 /// Codex's session logs are read from the end, at most this much.
 const CODEX_TAIL: u64 = 512 * 1024;
 /// Rows shown per account (the page must fit Mini Island's height).
@@ -159,11 +157,8 @@ pub fn view(acc: &Account) -> View {
 
 fn make_view(u: &Usage, expired: bool, codex: bool, now: i64, offset: i64) -> View {
     let rows = u.windows.iter().take(WINDOWS_MAX).map(|w| row(w, now, offset)).collect::<Vec<_>>();
-    let age = now - u.updated;
+    // No "Updated 18 min ago" (7 Dec 2026, the owner: "updated nya gausah").
     let mut note = String::new();
-    if u.updated > 0 && (age >= STALE_S || expired) {
-        note = format!("Updated {}", ago(age));
-    }
     if expired && !codex {
         let hint = if u.windows.is_empty() { "Open Claude Code to see usage" } else { "Open Claude Code to refresh" };
         note = if note.is_empty() { hint.to_string() } else { format!("{note}\n{hint}") };
@@ -208,17 +203,6 @@ pub fn when(at: i64, now: i64, offset: i64) -> String {
     } else {
         let (_, m, d) = crate::local_time::add_days(1970, 1, 1, day);
         format!("{d} {}", MONTHS[(m as usize).saturating_sub(1) % 12])
-    }
-}
-
-/// "just now", "18 min ago", "3 h ago", "2 days ago".
-pub fn ago(secs: i64) -> String {
-    let m = secs.max(0) / 60;
-    match m {
-        0 => "just now".into(),
-        1..=59 => format!("{m} min ago"),
-        60..=2879 => format!("{} h ago", m / 60),
-        _ => format!("{} days ago", m / 1440),
     }
 }
 
@@ -868,6 +852,10 @@ fn demo_view(id: &str) -> View {
             true,
         ),
         "codex-main" => (Usage { plan: "Plus".into(), windows: vec![w("5-hour", 12.0, 3), w("Weekly", 35.0, 120)], updated: now - 18 * 60, ..Usage::default() }, false),
+        // Antigravity: three accounts, one spent (as the owner's 7 Dec 2026).
+        "antigravity-ichirou-example-com" => (Usage { windows: vec![w("5-hour", 0.0, 4), w("Week · Gemini", 31.0, 100), w("Week · Claude/GPT", 0.0, 100)], updated: now, ..Usage::default() }, false),
+        "antigravity-mihawk-example-com" => (Usage { windows: vec![w("5-hour", 100.0, 2), w("Week · Gemini", 25.0, 160), w("Week · Claude/GPT", 0.0, 160)], updated: now - 47 * 60, ..Usage::default() }, false),
+        "antigravity-decka-example-com" => (Usage { windows: vec![w("5-hour", 82.0, 1), w("Week · Gemini", 64.0, 60), w("Week · Claude/GPT", 12.0, 60)], updated: now, ..Usage::default() }, false),
         _ => return View::default(),
     };
     make_view(&u, expired, id.starts_with("codex"), now, offset)
@@ -932,8 +920,6 @@ mod tests {
         assert_eq!(when(parse_iso("2026-11-18T15:00:00Z").unwrap(), now, wib), "22:00");
         assert_eq!(when(parse_iso("2026-11-20T15:00:00Z").unwrap(), now, wib), "Fri 22:00");
         assert_eq!(when(parse_iso("2026-11-30T15:00:00Z").unwrap(), now, wib), "30 Nov");
-        assert_eq!(ago(18 * 60 + 5), "18 min ago");
-        assert_eq!(ago(3 * 3600), "3 h ago");
     }
 
     #[test]
@@ -943,7 +929,7 @@ mod tests {
         assert_eq!(v.note, "");
         assert_eq!(v.rows[0].used_text, "32% used");
         let v = make_view(&u, true, false, 1000 + 18 * 60, 0);
-        assert_eq!(v.note, "Updated 18 min ago\nOpen Claude Code to refresh");
+        assert_eq!(v.note, "Open Claude Code to refresh");
         let v = make_view(&u, false, false, 20_000, 0);
         assert_eq!(v.rows[0].used, 0.0, "past the reset");
         assert_eq!(v.rows[0].resets, "reset");

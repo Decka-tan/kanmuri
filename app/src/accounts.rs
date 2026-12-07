@@ -71,7 +71,8 @@ const DEMO: &[u8] = br#"{"accounts":[
     {"id":"claude-daffa","service":"claude","name":"Daffa Max"},
     {"id":"codex-main","service":"codex","name":"Main"},
     {"id":"antigravity-ichirou-example-com","service":"antigravity","name":"ichirou","email":"ichirou@example.com"},
-    {"id":"antigravity-mihawk-example-com","service":"antigravity","name":"mihawk","email":"mihawk@example.com"}],
+    {"id":"antigravity-mihawk-example-com","service":"antigravity","name":"mihawk","email":"mihawk@example.com"},
+    {"id":"antigravity-decka-example-com","service":"antigravity","name":"decka","email":"decka@example.com"}],
     "active":{"desktop":"desktop-partner","claude":"claude-partner","codex":"codex-main","antigravity":"antigravity-ichirou-example-com"}}"#;
 
 pub fn parse(bytes: &[u8]) -> Vec<Account> {
