@@ -481,10 +481,10 @@ component AccountsCard inherits Card {
                 HorizontalLayout {
                     spacing: 6px;
                     // A terminal signed in as this account; its folder in Explorer.
-                    if root.service != "desktop" : SmallButton { glyph: "\u{E756}"; clicked => { root.act("terminal", a.id, ""); } }
-                    SmallButton { glyph: "\u{E838}"; clicked => { root.act("reveal", a.id, ""); } }
+                    if root.service == "claude" || root.service == "codex" : SmallButton { glyph: "\u{E756}"; clicked => { root.act("terminal", a.id, ""); } }
+                    if root.service != "antigravity" : SmallButton { glyph: "\u{E838}"; clicked => { root.act("reveal", a.id, ""); } }
                     if a.can-sign-in : SmallButton { label: "Sign in…"; clicked => { root.act("signin", a.id, ""); } }
-                    if !a.is-default : SmallButton { label: "Remove"; enabled: !(root.service == "desktop" && a.active); clicked => { root.act("remove", a.id, ""); } }
+                    if !a.is-default : SmallButton { label: "Remove"; enabled: !((root.service == "desktop" || root.service == "antigravity") && a.active); clicked => { root.act("remove", a.id, ""); } }
                 }
             }
         }
@@ -497,8 +497,9 @@ component AccountsCard inherits Card {
         padding-top: 10px;
         padding-bottom: 12px;
         spacing: 8px;
-        add-field := Field { width: 220px; placeholder: "New account's name"; save-on-leave: false; accepted(t) => { root.act("add", root.service, t); } }
-        SmallButton { label: "Add"; glyph: SetGlyphs.add; clicked => { root.act("add", root.service, add-field.value); } }
+        // Antigravity names the account after the e-mail it signs in with: no name to type.
+        add-field := Field { visible: root.service != "antigravity"; width: root.service != "antigravity" ? 220px : 0px; placeholder: "New account's name"; save-on-leave: false; accepted(t) => { root.act("add", root.service, t); } }
+        SmallButton { label: root.service == "antigravity" ? "Add another…" : "Add"; glyph: SetGlyphs.add; clicked => { root.act("add", root.service, add-field.value); } }
         Text { horizontal-stretch: 1; text: root.add-hint; color: K.hint; font-size: 12px; vertical-alignment: center; wrap: word-wrap; }
     }
 }
@@ -1098,10 +1099,12 @@ export component SettingsWindow inherits Window {
     in property <[AccountSetting]> accounts-desktop;
     in property <[AccountSetting]> accounts-claude;
     in property <[AccountSetting]> accounts-codex;
+    in property <[AccountSetting]> accounts-antigravity;
     // The island's Accounts tab: which columns it shows.
     in-out property <bool> show-desktop: true;
     in-out property <bool> show-claude: true;
     in-out property <bool> show-codex: true;
+    in-out property <bool> show-antigravity: true;
     in property <string> account-note;
     callback account-act(string, string, string);
     // Settings > Accounts > Send setup.
@@ -1233,7 +1236,7 @@ export component SettingsWindow inherits Window {
                                 : root.page == "focus" ? "Pomodoro rounds and breaks."
                                 : root.page == "prayer" ? "Today's prayer times (Kemenag), worked out on this PC."
                                 : root.page == "day" ? "How much of your day, week, month and year has gone."
-                                : root.page == "accounts" ? "The Claude Desktop, Claude Code and Codex accounts the island switches between."
+                                : root.page == "accounts" ? "The Claude Desktop, Claude Code, Codex and Antigravity accounts the island switches between."
                                 : root.page == "system" ? "Small notices for what changes on this PC."
                                 : "Answer Claude Code's permission requests from the island.";
                             color: K.hint;
@@ -1737,7 +1740,8 @@ export component SettingsWindow inherits Window {
                 if root.page == "accounts" : Card {
                     SettingRow { title: "Claude Desktop"; hint: "A column on the island's Accounts tab."; Toggle { on: root.show-desktop; toggled(v) => { root.show-desktop = v; root.flag-changed("accounts.show.desktop", v); } } }
                     SettingRow { title: "Claude Code"; hint: "A column on the island's Accounts tab."; Toggle { on: root.show-claude; toggled(v) => { root.show-claude = v; root.flag-changed("accounts.show.claude", v); } } }
-                    SettingRow { title: "Codex"; hint: "A column on the island's Accounts tab."; last: true; Toggle { on: root.show-codex; toggled(v) => { root.show-codex = v; root.flag-changed("accounts.show.codex", v); } } }
+                    SettingRow { title: "Codex"; hint: "A column on the island's Accounts tab."; Toggle { on: root.show-codex; toggled(v) => { root.show-codex = v; root.flag-changed("accounts.show.codex", v); } } }
+                    SettingRow { title: "Antigravity"; hint: "A column on the island's Accounts tab."; last: true; Toggle { on: root.show-antigravity; toggled(v) => { root.show-antigravity = v; root.flag-changed("accounts.show.antigravity", v); } } }
                 }
                 if root.page == "accounts" : Heading { text: "CLAUDE DESKTOP"; }
                 if root.page == "accounts" : AccountsCard {
@@ -1792,6 +1796,13 @@ export component SettingsWindow inherits Window {
                     service: "codex";
                     rows: root.accounts-codex;
                     add-hint: "A terminal opens to sign it in.";
+                    act(a, id, v) => { root.account-act(a, id, v); }
+                }
+                if root.page == "accounts" : Heading { text: "ANTIGRAVITY"; }
+                if root.page == "accounts" : AccountsCard {
+                    service: "antigravity";
+                    rows: root.accounts-antigravity;
+                    add-hint: "Antigravity closes and opens again signed out on this PC (the account you're on now stays here). Sign in there with the other Google account and it shows up here.";
                     act(a, id, v) => { root.account-act(a, id, v); }
                 }
             }

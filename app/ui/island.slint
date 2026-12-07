@@ -54,7 +54,7 @@ export struct TabInfo {
     label: string,
 }
 
-// One Claude Desktop, Claude Code or Codex account (Accounts tab).
+// One Claude Desktop, Claude Code, Codex or Antigravity account (Accounts tab).
 // One limit window under an account (Accounts tab): "5-hour", 0.32, "32% used", "resets 22:00".
 export struct UsageRow {
     label: string,
@@ -465,7 +465,7 @@ global Glyphs {
         return id == "calc" ? "\u{E8EF}" : id == "day" ? "\u{EB05}" : id == "notifications" ? "\u{EA8F}" : id == "music" ? "\u{EC4F}" : id == "lyrics" ? "\u{E8E4}" : id == "accounts" ? "\u{E716}" : id == "control" ? "\u{E9E9}" : "\u{E8D6}";
     }
     public pure function service(title: string) -> string {
-        return title == "Claude Desktop" ? "\u{E7F4}" : title == "Claude Code" ? "\u{E756}" : "\u{E943}";
+        return title == "Claude Desktop" ? "\u{E7F4}" : title == "Claude Code" ? "\u{E756}" : title == "Antigravity" ? "\u{E734}" : "\u{E943}";
     }
 }
 

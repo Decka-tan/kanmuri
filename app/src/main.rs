@@ -1229,6 +1229,8 @@ fn set_calc(ui: &Island, input: &str) {
 fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[String], claude_in_use: &[String]) -> f32 {
     ui.set_account_hint_id(hint.0.as_str().into());
     ui.set_account_hint(hint.1.as_str().into());
+    // Antigravity's live login becomes (or stays) its account: signing in there adds it.
+    accounts::antigravity::capture();
     let switched = accounts::load();
     // A switch is done once saved (`switched`), even before a session runs on it.
     let pending = if switched.iter().any(|a| a.id == pending && a.active) { "" } else { pending };
@@ -4094,7 +4096,7 @@ fn load_chats(win: &SettingsWindow, id: String) {
     });
 }
 
-/// Settings > Accounts' three lists, read now, and a line after a failed change.
+/// Settings > Accounts' lists, read now, and a line after a failed change.
 fn fill_accounts(win: &SettingsWindow, note: &str) {
     let all = accounts::managed();
     let rows = |service: &str| {
@@ -4108,7 +4110,7 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
                 warning: m.warning.as_str().into(),
                 active: m.active,
                 is_default: m.is_default,
-                can_sign_in: m.service != "desktop",
+                can_sign_in: m.service == "claude" || m.service == "codex",
             })
             .collect();
         ModelRc::new(VecModel::from(v))
@@ -4116,12 +4118,14 @@ fn fill_accounts(win: &SettingsWindow, note: &str) {
     win.set_accounts_desktop(rows("desktop"));
     win.set_accounts_claude(rows("claude"));
     win.set_accounts_codex(rows("codex"));
+    win.set_accounts_antigravity(rows("antigravity"));
     // Which columns the island's Accounts tab shows.
     let hidden = with_state(|s| s.settings.general.accounts_hidden.clone()).unwrap_or_default();
     let shown = |service: &str| !hidden.iter().any(|h| h == service);
     win.set_show_desktop(shown("desktop"));
     win.set_show_claude(shown("claude"));
     win.set_show_codex(shown("codex"));
+    win.set_show_antigravity(shown("antigravity"));
     win.set_account_note(note.into());
     fill_setup(win);
 }
@@ -4330,6 +4334,22 @@ fn open_settings(ui: &Island) {
     let me = win.as_weak();
     win.on_account_act(move |action, id, value| {
         let (Some(ui), Some(win)) = (island.upgrade(), me.upgrade()) else { return };
+        // Antigravity adds the account it is signed in to: it closes (up to 15 s),
+        // signs out on this PC and opens again, off the UI thread.
+        if action.as_str() == "add" && id.as_str() == "antigravity" {
+            win.set_account_note("Closing Antigravity…".into());
+            let (island, me) = (ui.as_weak(), win.as_weak());
+            std::thread::spawn(move || {
+                let done = accounts::antigravity::add();
+                store::log(&format!("accounts: add antigravity: {done:?}"));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let (Some(ui), Some(win)) = (island.upgrade(), me.upgrade()) else { return };
+                    fill_accounts(&win, &done.unwrap_or_else(|e| format!("Couldn't add: {e}")));
+                    refresh(&ui);
+                });
+            });
+            return;
+        }
         let done = match action.as_str() {
             "rename" => accounts::rename(&id, &value),
             "remove" => accounts::remove(&id),

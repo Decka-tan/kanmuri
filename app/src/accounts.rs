@@ -1,4 +1,4 @@
-// Accounts: the Claude Desktop, Claude Code and Codex accounts, and the switch
+// Accounts: the Claude Desktop, Claude Code, Codex and Antigravity accounts, and the switch
 // between them. Kanmuri does the switching itself (it used to ask NotchDeck, an
 // AccountDeck fork, which is no longer needed); the accounts stay where
 // NotchDeck kept them, %USERPROFILE%\.accountdeck (state.json and one folder per
@@ -12,6 +12,8 @@
 //    config.json). Switching closes Claude, saves those files into the current
 //    account's folder, puts the chosen account's back and opens Claude again.
 //    "Local State" (the key that unlocks them on this Windows account) stays.
+//  - Antigravity: its login is one Credential Manager entry, copied per
+//    account and written back on a switch (see `mod antigravity`).
 // Nothing is sent anywhere; tokens are never read out of their files.
 
 use serde_json::Value;
@@ -29,7 +31,7 @@ pub struct Account {
 }
 
 /// The services shown, in order, with their titles.
-pub const SERVICES: [(&str, &str); 3] = [("desktop", "Claude Desktop"), ("claude", "Claude Code"), ("codex", "Codex")];
+pub const SERVICES: [(&str, &str); 4] = [("desktop", "Claude Desktop"), ("claude", "Claude Code"), ("codex", "Codex"), ("antigravity", "Antigravity")];
 
 fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
@@ -67,8 +69,10 @@ const DEMO: &[u8] = br#"{"accounts":[
     {"id":"desktop-partner","service":"desktop","name":"Partner Kyou Ultra"},
     {"id":"claude-partner","service":"claude","name":"Partner Area Ultra"},
     {"id":"claude-daffa","service":"claude","name":"Daffa Max"},
-    {"id":"codex-main","service":"codex","name":"Main"}],
-    "active":{"desktop":"desktop-partner","claude":"claude-partner","codex":"codex-main"}}"#;
+    {"id":"codex-main","service":"codex","name":"Main"},
+    {"id":"antigravity-ichirou-example-com","service":"antigravity","name":"ichirou","email":"ichirou@example.com"},
+    {"id":"antigravity-mihawk-example-com","service":"antigravity","name":"mihawk","email":"mihawk@example.com"}],
+    "active":{"desktop":"desktop-partner","claude":"claude-partner","codex":"codex-main","antigravity":"antigravity-ichirou-example-com"}}"#;
 
 pub fn parse(bytes: &[u8]) -> Vec<Account> {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
@@ -123,6 +127,7 @@ pub fn needs_confirm(id: &str) -> Option<String> {
             1 => Some("Click again: closes 1 Claude Code terminal".into()),
             n => Some(format!("Click again: closes {n} Claude Code terminals")),
         },
+        "antigravity" => antigravity::running().then(|| "Click again to restart Antigravity".into()),
         _ => None,
     }
 }
@@ -246,6 +251,21 @@ pub struct Managed {
     pub warning: String,
 }
 
+/// A Claude Desktop slot's `config.json`: the live one in Claude's data
+/// folder for the active slot, the saved one in its folder otherwise.
+pub fn desktop_config_path(dir: &Path, active: bool) -> PathBuf {
+    if active { desktop::support().join("config.json") } else { dir.join("config.json") }
+}
+
+/// A Claude Code slot's (uuid, e-mail): the one its own token answers to
+/// (usage.rs asks the profile endpoint) while it still has a token, else its
+/// `.claude.json`, which Claude Desktop may have overwritten with another
+/// account for the default slot.
+fn claude_identity(id: &str, dir: &Path, is_default: bool) -> Option<(String, String)> {
+    let signed_in = dir.join(".credentials.json").exists();
+    signed_in.then(|| crate::usage::claude_identity(id)).flatten().or_else(|| claude_account(dir, is_default))
+}
+
 fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
@@ -304,6 +324,7 @@ fn base64url(s: &str) -> Option<Vec<u8>> {
 /// of one app are the same account (two logins of one account: switching
 /// between them changes nothing).
 pub fn managed() -> Vec<Managed> {
+    antigravity::capture();
     let Some(state) = read_json(&state_path()) else { return Vec::new() };
     let active = state.get("active").cloned().unwrap_or(Value::Null);
     let list = state.get("accounts").and_then(|l| l.as_array()).cloned().unwrap_or_default();
@@ -319,7 +340,7 @@ pub fn managed() -> Vec<Managed> {
         let is_active = active.get(service).and_then(|x| x.as_str()) == Some(id);
         let dir = account_dir(a, id);
         let (signed_in_as, key) = match service {
-            "claude" => match claude_account(&dir, is_default) {
+            "claude" => match claude_identity(id, &dir, is_default) {
                 Some((uuid, email)) => (if email.is_empty() { "Signed in".to_string() } else { email }, Some(uuid)),
                 None => ("Not signed in".to_string(), None),
             },
@@ -327,9 +348,19 @@ pub fn managed() -> Vec<Managed> {
                 Some(e) => (e.clone(), Some(e)),
                 None => ("Not signed in".to_string(), None),
             },
+            "antigravity" => {
+                let email = a.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let shown = if !antigravity::has_saved(id) {
+                    "No saved login".to_string()
+                } else if is_active {
+                    format!("Open in Antigravity now · {email}")
+                } else {
+                    email.clone()
+                };
+                (shown, Some(email).filter(|e| !e.is_empty()))
+            }
             _ => {
-                let cfg = if is_active { desktop::support().join("config.json") } else { dir.join("config.json") };
-                let uuid = desktop::account_uuid(&cfg);
+                let uuid = desktop::account_uuid(&desktop_config_path(&dir, is_active));
                 let has = if is_active { desktop::has_login(&desktop::support()) } else { desktop::slot_has_login(&dir) };
                 (if has { if is_active { "Open in Claude now".into() } else { "Saved login".into() } } else { "Sign in after switching".to_string() }, uuid)
             }
@@ -349,14 +380,13 @@ pub fn managed() -> Vec<Managed> {
         .filter(|a| a.get("service").and_then(|x| x.as_str()) == Some("claude"))
         .filter_map(|a| {
             let id = a.get("id")?.as_str()?;
-            claude_account(&account_dir(a, id), a.get("isDefault").and_then(|x| x.as_bool()).unwrap_or(false))
+            claude_identity(id, &account_dir(a, id), a.get("isDefault").and_then(|x| x.as_bool()).unwrap_or(false))
         })
         .collect();
     for m in out.iter_mut().filter(|m| m.service == "desktop") {
         let a = list.iter().find(|a| a.get("id").and_then(|x| x.as_str()) == Some(m.id.as_str()));
         let dir = a.map(|a| account_dir(a, &m.id)).unwrap_or_default();
-        let cfg = if m.active { desktop::support().join("config.json") } else { dir.join("config.json") };
-        if let Some(u) = desktop::account_uuid(&cfg) {
+        if let Some(u) = desktop::account_uuid(&desktop_config_path(&dir, m.active)) {
             if let Some((_, e)) = emails.iter().find(|(uu, e)| *uu == u && !e.is_empty()) {
                 m.signed_in_as = format!("{} · {e}", m.signed_in_as);
             }
@@ -409,6 +439,9 @@ pub fn rename(id: &str, name: &str) -> Result<(), String> {
 /// after switching to it.
 pub fn add(service: &str, name: &str) -> Result<String, String> {
     let name = name.trim();
+    if service == "antigravity" {
+        return Err("an Antigravity account is added by signing in to it (add_antigravity)".into());
+    }
     if name.is_empty() || !SERVICES.iter().any(|(s, _)| *s == service) {
         return Err("a name, please".into());
     }
@@ -447,6 +480,10 @@ pub fn remove(id: &str) -> Result<(), String> {
         if service == "desktop" && active.get("desktop").and_then(|x| x.as_str()) == Some(id) {
             return Err("switch Claude to another account first".into());
         }
+        // The signed-in one would come straight back (its login is captured on sight).
+        if service == "antigravity" && active.get("antigravity").and_then(|x| x.as_str()) == Some(id) {
+            return Err("switch Antigravity to another account first".into());
+        }
         gone = Some(account_dir(&a, id));
         list.remove(i);
         if active.get(&service).and_then(|x| x.as_str()) == Some(id) {
@@ -477,6 +514,7 @@ pub fn sign_in(id: &str) -> Result<(), String> {
     let (var, run) = match service {
         "claude" => ("CLAUDE_CONFIG_DIR", "claude /login"),
         "codex" => ("CODEX_HOME", "codex login"),
+        "antigravity" => return Err("Antigravity signs in in its own app".into()),
         _ => return Err("Claude Desktop signs in after switching to it".into()),
     };
     let name = a.get("name").and_then(|x| x.as_str()).unwrap_or(id).replace(['"', '&', '|', '<', '>', '^', '%'], " ");
@@ -570,6 +608,7 @@ pub fn switch(id: &str) -> Result<String, String> {
                 None => format!("Sign in to Claude as {name}"),
             })
         }
+        "antigravity" => antigravity::switch(id, &name),
         _ => Err(format!("can't switch {service}")),
     }
 }
@@ -884,9 +923,377 @@ for ($i = 0; $i -lt 40; $i++) {{ Start-Sleep -Milliseconds 500; if (@(Get-Desk).
     }
 }
 
+// ── Antigravity ─────────────────────────────────────────────────────────────
+// As kanmuri-linux does it (5 Dec 2026). Antigravity keeps its one login in the
+// OS credential store: on Linux the keyring entry service=gemini
+// username=antigravity, here Credential Manager's generic `gemini:antigravity`
+// (user "antigravity", persisted on this machine; read 7 Dec 2026). Either way
+// a UTF-8 JSON blob with the OAuth token and `id_token_email`. An account is a
+// copy of that blob, one per e-mail, its id `antigravity-<e-mail slug>` and its
+// name the e-mail's local part. kanmuri-linux keeps the copies in
+// .accountdeck/antigravity/<id>/keyring.secret; here they stay in Credential
+// Manager (`Kanmuri:antigravity:<id>`), so no token lands on disk.
+//  - Capture (each look at the accounts): the live login is copied into its
+//    account (made on first sight) and marked active, so a token Antigravity
+//    refreshed is never lost. Signed out: no account is active.
+//  - Switch: capture, close the app (it reads its login only at start), capture
+//    again (it may have refreshed the token while closing), write the chosen
+//    copy back, open the app again.
+//  - Add: close the app, capture, delete the live entry (on this PC only: the
+//    token is not revoked) and open the app signed out, to sign in with another
+//    account; the next capture adds it.
+// No usage: kanmuri-linux reads it from `agy usage`, and Windows has no `agy`.
+pub mod antigravity {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Security::Credentials::{CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
+
+    /// The login Antigravity reads.
+    const LIVE: &str = "gemini:antigravity";
+    const LIVE_USER: &str = "antigravity";
+    /// Credential Manager's limit for a generic credential's blob.
+    const BLOB_MAX: usize = 5 * 512;
+
+    fn copy_target(id: &str) -> String {
+        format!("Kanmuri:antigravity:{id}")
+    }
+
+    fn cred_read(target: &str) -> Option<String> {
+        unsafe {
+            let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+            CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut p).ok()?;
+            let c = &*p;
+            let bytes = if c.CredentialBlob.is_null() { Vec::new() } else { std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec() };
+            CredFree(p as *const _);
+            String::from_utf8(bytes).ok().filter(|s| !s.trim().is_empty())
+        }
+    }
+
+    fn cred_write(target: &str, user: &str, blob: &str) -> Result<(), String> {
+        if blob.len() > BLOB_MAX {
+            return Err("the login is too big for Credential Manager".into());
+        }
+        let mut t: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+        let mut u: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
+        let mut b = blob.as_bytes().to_vec();
+        let c = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: PWSTR(t.as_mut_ptr()),
+            UserName: PWSTR(u.as_mut_ptr()),
+            CredentialBlobSize: b.len() as u32,
+            CredentialBlob: b.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        unsafe { CredWriteW(&c, 0) }.map_err(|e| format!("Credential Manager: {e}"))
+    }
+
+    fn cred_delete(target: &str) -> Result<(), String> {
+        match unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            Err(e) => Err(format!("Credential Manager: {e}")),
+        }
+    }
+
+    /// The e-mail the login is for (`id_token_email`); nothing else is read.
+    pub fn email(blob: &str) -> Option<String> {
+        let v: Value = serde_json::from_str(blob).ok()?;
+        Some(v.get("id_token_email")?.as_str()?.trim().to_string()).filter(|e| !e.is_empty())
+    }
+
+    /// kanmuri-linux's id: `antigravity-` and the e-mail in lower case, every
+    /// other character than a letter or digit a dash.
+    pub fn id_for(email: &str) -> String {
+        let slug: String = email.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        format!("antigravity-{}", slug.trim_matches('-'))
+    }
+
+    /// Whether the account has a saved login to switch to.
+    pub fn has_saved(id: &str) -> bool {
+        !demo() && cred_read(&copy_target(id)).is_some()
+    }
+
+    /// The live login's account in `state` (added on first sight) made the
+    /// active one; signed out (`live_email` None), no account is. Its id.
+    pub fn capture_into(state: &mut Value, live_email: Option<&str>) -> Option<String> {
+        if !state.get("accounts").is_some_and(|l| l.is_array()) {
+            state["accounts"] = Value::Array(Vec::new());
+        }
+        let Some(email) = live_email else {
+            if state.get("active").and_then(|a| a.get("antigravity")).is_some() {
+                set_active(state, "antigravity", "");
+            }
+            return None;
+        };
+        let found = state["accounts"].as_array().and_then(|l| {
+            l.iter()
+                .find(|a| a.get("service").and_then(|x| x.as_str()) == Some("antigravity") && a.get("email").and_then(|x| x.as_str()) == Some(email))
+                .and_then(|a| a.get("id").and_then(|x| x.as_str()).map(str::to_string))
+        });
+        let id = found.unwrap_or_else(|| {
+            let id = id_for(email);
+            let name = email.split('@').next().unwrap_or(email).to_string();
+            if let Some(l) = state["accounts"].as_array_mut() {
+                l.push(serde_json::json!({ "id": id, "service": "antigravity", "name": name, "email": email }));
+            }
+            id
+        });
+        set_active(state, "antigravity", &id);
+        Some(id)
+    }
+
+    /// Copies the live login into its account and saves the state when it
+    /// changed. Nothing is written for an account whose copy couldn't be saved.
+    fn capture_now() {
+        // Demo accounts and snapshots never write the real ones.
+        if demo() || std::env::var_os("KANMURI_SNAPSHOT").is_some() {
+            return;
+        }
+        let live = cred_read(LIVE);
+        let path = state_path();
+        let Some(before) = read_json(&path) else { return }; // no accounts set up: nothing to add to
+        let mut state = before.clone();
+        if let Some(id) = capture_into(&mut state, live.as_deref().and_then(email).as_deref()) {
+            let blob = live.as_deref().unwrap_or("");
+            if cred_read(&copy_target(&id)).as_deref() != Some(blob) {
+                if let Err(e) = cred_write(&copy_target(&id), &id, blob) {
+                    crate::store::log(&format!("accounts: antigravity: saving {id} failed: {e}"));
+                    return;
+                }
+            }
+        }
+        if state != before {
+            let _ = write_state(&path, &state);
+        }
+    }
+
+    /// `capture_now`, at most every 2 s (the Accounts tab asks on each refresh).
+    pub fn capture() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        {
+            let Ok(mut last) = LAST.lock() else { return };
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        capture_now();
+    }
+
+    /// Antigravity's main processes from (pid, parent pid, exe name): an
+    /// Antigravity.exe not started by another (its helpers are).
+    pub fn main_pids(procs: &[(u32, u32, String)]) -> Vec<u32> {
+        let is_ag = |name: &str| name.eq_ignore_ascii_case("antigravity.exe");
+        procs
+            .iter()
+            .filter(|(_, _, n)| is_ag(n))
+            .filter(|(_, ppid, _)| !procs.iter().any(|(pid, _, n)| pid == ppid && is_ag(n)))
+            .map(|(pid, _, _)| *pid)
+            .collect()
+    }
+
+    fn processes() -> Vec<(u32, u32, String)> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+        let mut procs = Vec::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e).is_ok();
+            while ok {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                procs.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
+                ok = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        procs
+    }
+
+    pub fn running() -> bool {
+        !main_pids(&processes()).is_empty()
+    }
+
+    fn exe_path(pid: u32) -> Option<PathBuf> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+            let _ = CloseHandle(h);
+            ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        }
+    }
+
+    /// Where the installer puts it.
+    fn default_exe() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Programs\\antigravity\\Antigravity.exe")
+    }
+
+    /// Asks each of the main processes' windows to close, as their close button.
+    fn post_close(pids: &[u32]) {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER, WM_CLOSE};
+        unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+            let pids = &*(lp.0 as *const Vec<u32>);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pids.contains(&pid) && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd, GW_OWNER).map_or(true, |o| o.is_invalid()) {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            BOOL(1)
+        }
+        let list: Vec<u32> = pids.to_vec();
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&list as *const Vec<u32> as isize));
+        }
+    }
+
+    /// Closes the app as closing its windows would (kanmuri-linux: SIGTERM to
+    /// the main process) and waits up to 15 s; never forced, so unsaved work
+    /// can ask first. The exe to open again; None when it wasn't running.
+    fn close() -> Result<Option<PathBuf>, String> {
+        let mains = main_pids(&processes());
+        if mains.is_empty() {
+            return Ok(None);
+        }
+        let exe = mains.iter().find_map(|p| exe_path(*p)).unwrap_or_else(default_exe);
+        post_close(&mains);
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !running() {
+                return Ok(Some(exe));
+            }
+        }
+        Err("Antigravity didn't close: close it, then try again".into())
+    }
+
+    fn open(exe: &Path) -> bool {
+        exe.exists()
+            && std::process::Command::new(exe)
+                .current_dir(exe.parent().unwrap_or(Path::new(".")))
+                .env_remove("ELECTRON_RUN_AS_NODE")
+                .spawn()
+                .is_ok()
+    }
+
+    /// Switches Antigravity to the account. Blocking: off the UI thread.
+    pub fn switch(id: &str, name: &str) -> Result<String, String> {
+        capture_now(); // the current login's latest token first
+        if cred_read(&copy_target(id)).is_none() {
+            return Err(format!("{name} has no saved login: add it again"));
+        }
+        let exe = close()?;
+        capture_now(); // it may have refreshed the token while closing
+        let blob = cred_read(&copy_target(id)).ok_or_else(|| format!("{name} has no saved login: add it again"))?;
+        cred_write(LIVE, LIVE_USER, &blob)?;
+        edit_state(|_, active| {
+            active.insert("antigravity".into(), Value::String(id.to_string()));
+            Ok(())
+        })?;
+        Ok(match exe {
+            Some(e) if open(&e) => format!("Antigravity is {name}"),
+            Some(_) => format!("Antigravity is {name}: open it from Start"),
+            None => format!("Antigravity is {name} next time it opens"),
+        })
+    }
+
+    /// Signs Antigravity out on this PC (the live entry deleted, the token not
+    /// revoked, the current login kept as its account) and opens it to sign
+    /// in with another account. Blocking: off the UI thread.
+    pub fn add() -> Result<String, String> {
+        if demo() {
+            return Err("demo accounts".into());
+        }
+        if !state_path().exists() {
+            return Err("no accounts set up".into());
+        }
+        let exe = close()?;
+        capture_now();
+        cred_delete(LIVE)?;
+        edit_state(|_, active| {
+            active.insert("antigravity".into(), Value::String(String::new()));
+            Ok(())
+        })?;
+        let exe = exe.unwrap_or_else(default_exe);
+        Ok(if open(&exe) {
+            "Antigravity opened signed out: sign in there with the other account, and it shows up here.".into()
+        } else {
+            "Antigravity is signed out: open it and sign in with the other account, and it shows up here.".into()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_email_and_id_as_kanmuri_linux() {
+        assert_eq!(antigravity::email(r#"{"token":{"access_token":"x"},"id_token_email":" a@b.c ","writer_id":"w"}"#).as_deref(), Some("a@b.c"));
+        assert_eq!(antigravity::email(r#"{"id_token_email":""}"#), None);
+        assert_eq!(antigravity::email("nope"), None);
+        assert_eq!(antigravity::id_for("Ichirou.Buki@gmail.com"), "antigravity-ichirou-buki-gmail-com");
+    }
+
+    #[test]
+    fn antigravity_capture_adds_once_and_follows_sign_out() {
+        let mut s: Value = serde_json::from_str(r#"{"accounts":[{"id":"codex-main","service":"codex","name":"Main"}],"active":{"codex":"codex-main"}}"#).unwrap();
+        let id = antigravity::capture_into(&mut s, Some("ichirou.buki@gmail.com")).unwrap();
+        assert_eq!(id, "antigravity-ichirou-buki-gmail-com");
+        assert_eq!(s["active"]["antigravity"], id.as_str());
+        let a = parse(s.to_string().as_bytes());
+        let ag = a.iter().find(|a| a.service == "antigravity").unwrap();
+        assert_eq!((ag.name.as_str(), ag.active), ("ichirou.buki", true));
+        // Seen again (a renamed account keeps its name): not added twice.
+        s["accounts"][1]["name"] = Value::String("Work".into());
+        assert_eq!(antigravity::capture_into(&mut s, Some("ichirou.buki@gmail.com")).as_deref(), Some(id.as_str()));
+        assert_eq!(s["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(s["accounts"][1]["name"], "Work");
+        // A second account signs in: added and active.
+        let id2 = antigravity::capture_into(&mut s, Some("mihawk@gmail.com")).unwrap();
+        assert_eq!(s["accounts"].as_array().unwrap().len(), 3);
+        assert_eq!(s["active"]["antigravity"], id2.as_str());
+        // Signed out: none active, both kept, Codex untouched.
+        assert_eq!(antigravity::capture_into(&mut s, None), None);
+        assert_eq!(s["active"]["antigravity"], "");
+        assert_eq!(s["active"]["codex"], "codex-main");
+        assert!(parse(s.to_string().as_bytes()).iter().filter(|a| a.service == "antigravity").all(|a| !a.active));
+    }
+
+    #[test]
+    fn antigravity_signed_out_with_no_account_changes_nothing() {
+        let mut s: Value = serde_json::from_str(r#"{"accounts":[],"active":{"codex":"codex-main"}}"#).unwrap();
+        let before = s.clone();
+        assert_eq!(antigravity::capture_into(&mut s, None), None);
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn antigravity_main_process_is_the_one_not_started_by_itself() {
+        let p = |pid: u32, ppid: u32, name: &str| (pid, ppid, name.to_string());
+        let procs = vec![
+            p(1, 0, "explorer.exe"),
+            p(10, 1, "Antigravity.exe"),
+            p(11, 10, "Antigravity.exe"),
+            p(12, 10, "Antigravity.exe"),
+            p(13, 10, "language_server.exe"),
+            p(20, 1, "Claude.exe"),
+        ];
+        assert_eq!(antigravity::main_pids(&procs), vec![10]);
+        assert!(antigravity::main_pids(&procs[4..]).is_empty());
+    }
+
+    #[test]
+    fn antigravity_is_not_added_by_name() {
+        assert!(add("antigravity", "Someone").is_err());
+    }
 
     #[test]
     fn reads_accounts_and_the_active_one() {
@@ -1177,6 +1584,7 @@ pub fn terminal(id: &str, cwd: Option<&Path>, run: Option<&str>) -> Result<(), S
     let var = match service.as_str() {
         "claude" => "CLAUDE_CONFIG_DIR",
         "codex" => "CODEX_HOME",
+        "antigravity" => return Err("Antigravity has no terminal here".into()),
         _ => return Err("Claude Desktop has no terminal".into()),
     };
     let mut line = format!("title {name}");

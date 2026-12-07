@@ -52,6 +52,7 @@ windows = { version = "0.61", features = [
   "Win32_System_Shutdown",
   "Win32_System_Power",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Security_Credentials",
 ] }
 windows-core = "0.61"
 windows-collections = "0.2"

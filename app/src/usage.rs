@@ -9,8 +9,12 @@
 //   to refresh". Only the usage (no token) is kept, in %APPDATA%\Kanmuri\usage.json.
 // - Claude Desktop: its tokens stay in Electron's storage, untouched. Its
 //   `config.json` names the account it last signed in with
-//   (`lastKnownAccountUuid`); the Claude Code account with the same uuid
-//   (`oauthAccount.accountUuid` in its `.claude.json`) lends its plan and usage.
+//   (`lastKnownAccountUuid`); the Claude Code account with the same uuid lends
+//   its plan and usage. A Claude Code slot's uuid comes from
+//   api.anthropic.com/api/oauth/profile, asked with the slot's own token: the
+//   `oauthAccount` in `.claude.json` is only a fallback until then, because
+//   Claude Desktop's bundled Claude Code shares %USERPROFILE%\.claude.json and
+//   writes its own account there while `.credentials.json` keeps another's token.
 // - Codex: the `rate_limits` Codex writes into its newest session log
 //   (`<CODEX_HOME>\sessions\**\*.jsonl`), read from the end of that file.
 //
@@ -28,6 +32,8 @@ use serde_json::Value;
 use crate::accounts::Account;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// Who a token belongs to (account uuid and e-mail).
+const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// The network is asked about an account at most this often.
 const FETCH_EVERY_S: i64 = 5 * 60;
 /// Usage older than this says how old it is.
@@ -56,6 +62,12 @@ pub struct Usage {
     /// signed in again as someone else drops them: never one account's usage
     /// under another's name (the owner, 19 Nov 2026: "misleading").
     pub account: String,
+    /// The account's e-mail, from the profile endpoint ("" until asked).
+    pub email: String,
+    /// `account` came from the profile endpoint with this slot's own token,
+    /// not from `.claude.json` (which Claude Desktop may have overwritten).
+    /// False in a usage.json written before, so it is asked once.
+    pub profile_verified: bool,
 }
 
 #[derive(Default)]
@@ -68,6 +80,8 @@ struct Store {
     linked: HashMap<String, String>,
     /// When the network was last asked about an account (unix s).
     asked: HashMap<String, i64>,
+    /// When the profile endpoint was last asked about an account (unix s).
+    profile_asked: HashMap<String, i64>,
     loaded: bool,
     running: bool,
 }
@@ -391,8 +405,8 @@ fn account_uuid(dir: &Path) -> Option<String> {
 }
 
 /// Claude Desktop's `config.json`: only `lastKnownAccountUuid` is taken.
-fn desktop_uuid(dir: &Path) -> Option<String> {
-    let b = std::fs::read(dir.join("config.json")).ok()?;
+fn desktop_uuid(config: &Path) -> Option<String> {
+    let b = std::fs::read(config).ok()?;
     let v: Value = serde_json::from_slice(&b).ok()?;
     v.get("lastKnownAccountUuid")?.as_str().map(str::to_string)
 }
@@ -458,6 +472,28 @@ fn refresh(dir: &Path) -> Option<String> {
 
 /// GET the usage with the account's token. Errors never carry the token.
 fn fetch(token: &str) -> Result<Value, String> {
+    get_json(USAGE_URL, token)
+}
+
+/// GET who the token belongs to: (account uuid, e-mail).
+fn fetch_profile(token: &str) -> Result<(String, String), String> {
+    let v = get_json(PROFILE_URL, token)?;
+    parse_claude_profile(&v).ok_or_else(|| "profile without an account uuid".to_string())
+}
+
+/// The profile endpoint's answer: `account.uuid` (required) and `account.email`.
+pub fn parse_claude_profile(v: &Value) -> Option<(String, String)> {
+    let a = v.get("account")?;
+    let uuid = a.get("uuid")?.as_str()?.trim();
+    if uuid.is_empty() {
+        return None;
+    }
+    let email = a.get("email").and_then(Value::as_str).unwrap_or("").to_string();
+    Some((uuid.to_string(), email))
+}
+
+/// GET a JSON answer with an OAuth token. Errors never carry the token.
+fn get_json(url: &str, token: &str) -> Result<Value, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent("kanmuri")
@@ -465,7 +501,7 @@ fn fetch(token: &str) -> Result<Value, String> {
         .build()
         .into();
     let mut r = agent
-        .get(USAGE_URL)
+        .get(url)
         .header("Authorization", &format!("Bearer {token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .call()
@@ -485,8 +521,78 @@ fn dir_of(a: &Account) -> PathBuf {
     match a.service.as_str() {
         "claude" => home().join(".claude"),
         "codex" => home().join(".codex"),
+        // As accounts.rs keeps it: %USERPROFILE%\.accountdeck\desktop\<id>.
+        "desktop" => home().join(".accountdeck").join("desktop").join(&a.id),
         _ => PathBuf::new(),
     }
+}
+
+/// Without a verified profile, `.claude.json` says who is in the slot (the
+/// old way, kept for offline sweeps): another uuid there drops the numbers.
+/// A verified slot ignores it (Claude Desktop may have written another
+/// account there). Returns true when the numbers were dropped.
+fn settle_unverified(u: &mut Usage, file_uuid: Option<&str>) -> bool {
+    if u.profile_verified {
+        return false;
+    }
+    let who = file_uuid.unwrap_or("");
+    if u.account == who {
+        return false;
+    }
+    if u.account.is_empty() && u.windows.is_empty() {
+        u.account = who.to_string();
+        return false;
+    }
+    *u = Usage { plan: std::mem::take(&mut u.plan), account: who.to_string(), ..Usage::default() };
+    true
+}
+
+/// What the profile endpoint's answer did to a slot's usage.
+#[derive(Debug, PartialEq)]
+struct ProfileApplied {
+    changed: bool,
+    /// Another verified account in the slot: its numbers must be asked anew.
+    refetch: bool,
+}
+
+/// The profile endpoint names the slot's account. A verified slot that now
+/// names another account was signed in again: the old numbers go. An
+/// unverified one keeps its numbers (they were asked with this same token)
+/// and takes the uuid, which `.claude.json` may have had wrong.
+fn apply_profile(u: &mut Usage, uuid: &str, email: &str) -> ProfileApplied {
+    if u.account != uuid && u.profile_verified {
+        *u = Usage { plan: std::mem::take(&mut u.plan), account: uuid.to_string(), email: email.to_string(), profile_verified: true, ..Usage::default() };
+        return ProfileApplied { changed: true, refetch: true };
+    }
+    let changed = u.account != uuid || u.email != email || !u.profile_verified;
+    u.account = uuid.to_string();
+    u.email = email.to_string();
+    u.profile_verified = true;
+    ProfileApplied { changed, refetch: false }
+}
+
+/// Uuid → Claude Code account id; a verified slot wins over an unverified one.
+fn add_uuid(map: &mut HashMap<String, (String, bool)>, uuid: &str, id: &str, verified: bool) {
+    if uuid.is_empty() {
+        return;
+    }
+    match map.get(uuid) {
+        Some((_, true)) => {}
+        Some((_, false)) if !verified => {}
+        _ => {
+            map.insert(uuid.to_string(), (id.to_string(), verified));
+        }
+    }
+}
+
+/// Each Claude Desktop account (id, `lastKnownAccountUuid`) → the Claude Code account of that uuid.
+fn link_desktops(desktops: &[(String, Option<String>)], uuids: &HashMap<String, (String, bool)>) -> HashMap<String, String> {
+    desktops.iter().filter_map(|(id, u)| Some((id.clone(), uuids.get(u.as_deref()?)?.0.clone()))).collect()
+}
+
+/// A Claude Code account's verified (uuid, e-mail), from the profile endpoint.
+pub fn claude_identity(id: &str) -> Option<(String, String)> {
+    with_store(|s| s.usage.get(id).filter(|u| u.profile_verified && !u.account.is_empty()).map(|u| (u.account.clone(), u.email.clone())))
 }
 
 /// Reads every account's plan and usage; asks the network (when `online`)
@@ -498,31 +604,29 @@ pub fn sweep(accounts: &[Account], online: bool) {
         return;
     }
     let now = now_s();
-    let mut uuids: HashMap<String, String> = HashMap::new();
+    let mut uuids: HashMap<String, (String, bool)> = HashMap::new();
     let mut changed = false;
     for a in accounts {
         let dir = dir_of(a);
         match a.service.as_str() {
             "claude" => {
-                let who = account_uuid(&dir).unwrap_or_default();
-                if !who.is_empty() {
-                    uuids.insert(who.clone(), a.id.clone());
-                }
+                let file_uuid = account_uuid(&dir);
                 let Some(c) = read_creds(&dir, now) else {
                     // Signed out: nothing of whoever was here before.
                     with_store(|s| s.usage.remove(&a.id));
+                    add_uuid(&mut uuids, file_uuid.as_deref().unwrap_or(""), &a.id, false);
                     continue;
                 };
-                let (mut due, mut usage) = with_store(|s| {
+                let (mut due, mut usage, profile_asked) = with_store(|s| {
                     s.expired.insert(a.id.clone(), c.expired);
                     let u = s.usage.get(&a.id).cloned().unwrap_or_default();
                     let asked = s.asked.get(&a.id).copied().unwrap_or(0);
-                    (now - u.updated >= FETCH_EVERY_S && now - asked >= FETCH_EVERY_S, u)
+                    let pasked = s.profile_asked.get(&a.id).copied().unwrap_or(0);
+                    (now - u.updated >= FETCH_EVERY_S && now - asked >= FETCH_EVERY_S, u, pasked)
                 });
-                // Another account in this slot now (signed in again): the old
-                // numbers go, and the new account is asked at once.
-                if usage.account != who {
-                    usage = Usage { account: who.clone(), ..Usage::default() };
+                // Not verified yet: `.claude.json` stands in (another account
+                // there drops the numbers and asks again at once).
+                if settle_unverified(&mut usage, file_uuid.as_deref()) {
                     with_store(|s| s.asked.remove(&a.id));
                     due = true;
                     changed = true;
@@ -531,13 +635,32 @@ pub fn sweep(accounts: &[Account], online: bool) {
                     usage.plan = c.plan.clone();
                     changed = true;
                 }
+                // Asked when not verified yet, with every usage refresh, and when
+                // `.claude.json` names someone else (maybe a new sign-in, maybe
+                // Claude Desktop writing its own account): at most every 5 min.
+                let suspect = usage.profile_verified && file_uuid.as_deref().is_some_and(|f| f != usage.account);
+                let want_profile = online && (due || !usage.profile_verified || suspect) && now - profile_asked >= FETCH_EVERY_S;
                 // Expired: made fresh first (Claude Desktop's Claude Code never does it).
                 let mut c = c;
-                if online && due && c.expired {
+                if online && (due || want_profile) && c.expired {
                     if let Some(t) = refresh(&dir) {
                         c.token = t;
                         c.expired = false;
                         with_store(|s| s.expired.insert(a.id.clone(), false));
+                    }
+                }
+                if want_profile && !c.expired && !c.token.is_empty() {
+                    with_store(|s| s.profile_asked.insert(a.id.clone(), now));
+                    match fetch_profile(&c.token) {
+                        Ok((uuid, email)) => {
+                            let r = apply_profile(&mut usage, &uuid, &email);
+                            changed |= r.changed;
+                            if r.refetch {
+                                with_store(|s| s.asked.remove(&a.id));
+                                due = true;
+                            }
+                        }
+                        Err(e) => crate::store::log(&format!("usage: profile {} {e}", a.id)),
                     }
                 }
                 if online && due && !c.expired && !c.token.is_empty() {
@@ -551,6 +674,8 @@ pub fn sweep(accounts: &[Account], online: bool) {
                         Err(e) => crate::store::log(&format!("usage: {} {e}", a.id)),
                     }
                 }
+                let key = if usage.account.is_empty() { file_uuid.clone().unwrap_or_default() } else { usage.account.clone() };
+                add_uuid(&mut uuids, &key, &a.id, usage.profile_verified && !usage.account.is_empty());
                 with_store(|s| s.usage.insert(a.id.clone(), usage));
             }
             "codex" => {
@@ -561,11 +686,14 @@ pub fn sweep(accounts: &[Account], online: bool) {
             _ => {}
         }
     }
-    for a in accounts.iter().filter(|a| a.service == "desktop") {
-        if let Some(id) = desktop_uuid(&dir_of(a)).and_then(|u| uuids.get(&u).cloned()) {
-            with_store(|s| s.linked.insert(a.id.clone(), id));
-        }
-    }
+    let desktops: Vec<(String, Option<String>)> = accounts
+        .iter()
+        .filter(|a| a.service == "desktop")
+        .map(|a| (a.id.clone(), desktop_uuid(&crate::accounts::desktop_config_path(&dir_of(a), a.active))))
+        .collect();
+    // Rebuilt each sweep: a link to an account that left goes with it.
+    let linked = link_desktops(&desktops, &uuids);
+    with_store(|s| s.linked = linked);
     if changed && online {
         save();
     }
@@ -693,5 +821,145 @@ mod tests {
         assert_eq!(v.rows[0].resets, "reset");
         let none = Usage { plan: "Max 5x".into(), windows: vec![], updated: 0, ..Usage::default() };
         assert_eq!(make_view(&none, true, false, 1, 0).note, "Open Claude Code to see usage");
+    }
+
+    const PARTNER: &str = "cb724de4-5fcb-48f3-89dd-e9198871310a";
+    const STARTUP: &str = "ac922c91-3138-402c-987c-c7afc34a01fe";
+
+    fn win() -> Vec<Window> {
+        vec![Window { label: "5-hour".into(), used: 32.0, resets_at: Some(10_000) }]
+    }
+
+    #[test]
+    fn profile_answers() {
+        let v: Value = serde_json::from_str(r#"{"account":{"uuid":"cb724de4-5fcb-48f3-89dd-e9198871310a","email":"p@x.com"},"organization":{"organization_type":"claude_max"}}"#).unwrap();
+        assert_eq!(parse_claude_profile(&v), Some((PARTNER.into(), "p@x.com".into())));
+        let v: Value = serde_json::from_str(r#"{"account":{"uuid":"u1"}}"#).unwrap();
+        assert_eq!(parse_claude_profile(&v), Some(("u1".into(), String::new())), "no e-mail");
+        for bad in [r#"{"account":{"email":"p@x.com"}}"#, r#"{"account":{"uuid":""}}"#, r#"{"account":{"uuid":null}}"#, r#"{"account":null}"#, "null"] {
+            assert_eq!(parse_claude_profile(&serde_json::from_str(bad).unwrap()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn old_usage_json_is_unverified() {
+        let m: HashMap<String, Usage> = serde_json::from_str(r#"{"claude-default":{"plan":"Max 20x","windows":[],"updated":5,"account":"ac922c91-3138-402c-987c-c7afc34a01fe"}}"#).unwrap();
+        let u = &m["claude-default"];
+        assert_eq!(u.account, STARTUP);
+        assert!(!u.profile_verified);
+        assert_eq!(u.email, "");
+    }
+
+    #[test]
+    fn verified_profile_beats_a_clobbered_claude_json() {
+        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true };
+        assert!(!settle_unverified(&mut u, Some(STARTUP)), "Claude Desktop's account in .claude.json drops nothing");
+        assert_eq!(u.account, PARTNER);
+        assert_eq!(u.windows, win());
+        // The profile still says Partner: nothing changes.
+        assert_eq!(apply_profile(&mut u, PARTNER, "p@x.com"), ProfileApplied { changed: false, refetch: false });
+        assert_eq!(u.windows, win());
+    }
+
+    #[test]
+    fn unverified_cache_takes_the_profile_uuid_and_keeps_its_numbers() {
+        // usage.json written before: .claude.json had Startup's uuid, the numbers were Partner's token's.
+        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: STARTUP.into(), ..Usage::default() };
+        assert!(!settle_unverified(&mut u, Some(STARTUP)));
+        assert_eq!(apply_profile(&mut u, PARTNER, "p@x.com"), ProfileApplied { changed: true, refetch: false });
+        assert_eq!((u.account.as_str(), u.email.as_str(), u.profile_verified), (PARTNER, "p@x.com", true));
+        assert_eq!(u.windows, win());
+        assert_eq!(u.updated, 100);
+    }
+
+    #[test]
+    fn a_verified_slot_signed_in_again_drops_its_numbers() {
+        let mut u = Usage { plan: "Max 20x".into(), windows: win(), updated: 100, account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true };
+        assert_eq!(apply_profile(&mut u, STARTUP, "d@x.com"), ProfileApplied { changed: true, refetch: true });
+        assert_eq!((u.account.as_str(), u.email.as_str(), u.profile_verified), (STARTUP, "d@x.com", true));
+        assert!(u.windows.is_empty());
+        assert_eq!(u.updated, 0);
+    }
+
+    #[test]
+    fn unverified_slot_follows_claude_json_as_before() {
+        let mut u = Usage::default();
+        assert!(!settle_unverified(&mut u, Some(STARTUP)), "a first look takes the uuid");
+        assert_eq!(u.account, STARTUP);
+        u.windows = win();
+        u.updated = 100;
+        assert!(settle_unverified(&mut u, Some(PARTNER)), "another account in .claude.json drops the numbers");
+        assert_eq!(u.account, PARTNER);
+        assert!(u.windows.is_empty());
+    }
+
+    #[test]
+    fn unverified_slot_cannot_take_a_verified_uuid() {
+        let mut m = HashMap::new();
+        add_uuid(&mut m, PARTNER, "claude-default", true);
+        add_uuid(&mut m, PARTNER, "claude-other", false);
+        assert_eq!(m[PARTNER], ("claude-default".to_string(), true));
+        // The other order: the verified one takes it over.
+        let mut m = HashMap::new();
+        add_uuid(&mut m, STARTUP, "claude-default", false);
+        add_uuid(&mut m, STARTUP, "claude-daffa-kyou-team", true);
+        assert_eq!(m[STARTUP], ("claude-daffa-kyou-team".to_string(), true));
+        add_uuid(&mut m, "", "x", true);
+        assert!(!m.contains_key(""));
+        let links = link_desktops(&[("desktop-partner".into(), Some(STARTUP.into())), ("desktop-none".into(), None), ("desktop-gone".into(), Some("zzz".into()))], &m);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links["desktop-partner"], "claude-daffa-kyou-team");
+    }
+
+    /// A slot folder with a `.claude.json` naming `file_uuid` and a valid token.
+    fn claude_slot(root: &Path, name: &str, file_uuid: &str) -> Account {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".claude.json"), format!(r#"{{"oauthAccount":{{"accountUuid":"{file_uuid}"}}}}"#)).unwrap();
+        let exp = (now_s() + 3600) * 1000;
+        std::fs::write(dir.join(".credentials.json"), format!(r#"{{"claudeAiOauth":{{"accessToken":"t","expiresAt":{exp},"rateLimitTier":"default_claude_max_20x","subscriptionType":"max"}}}}"#)).unwrap();
+        Account { id: name.into(), service: "claude".into(), name: name.into(), active: false, dir: dir.to_string_lossy().into() }
+    }
+
+    fn desktop_slot(root: &Path, name: &str, uuid: &str) -> Account {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), format!(r#"{{"lastKnownAccountUuid":"{uuid}"}}"#)).unwrap();
+        Account { id: name.into(), service: "desktop".into(), name: name.into(), active: false, dir: dir.to_string_lossy().into() }
+    }
+
+    #[test]
+    fn sweep_links_desktop_by_verified_uuid_and_drops_stale_links() {
+        let root = std::env::temp_dir().join(format!("kanmuri-usage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Both slots' .claude.json say Startup (Claude Desktop wrote the default one's).
+        let partner = claude_slot(&root, "t-claude-partner", STARTUP);
+        let startup = claude_slot(&root, "t-claude-startup", STARTUP);
+        let desk = desktop_slot(&root, "t-desktop-partner", PARTNER);
+        with_store(|s| {
+            s.usage.insert(partner.id.clone(), Usage { plan: "Max 20x".into(), windows: win(), updated: now_s(), account: PARTNER.into(), email: "p@x.com".into(), profile_verified: true });
+        });
+        let accounts = vec![partner.clone(), startup.clone(), desk.clone()];
+        sweep(&accounts, false);
+        with_store(|s| {
+            let u = &s.usage[&partner.id];
+            assert_eq!(u.account, PARTNER, "the verified uuid stays");
+            assert_eq!(u.windows, win(), "and so do its numbers");
+            assert_eq!(s.usage[&startup.id].account, STARTUP);
+            assert_eq!(s.linked.get(&desk.id), Some(&partner.id));
+        });
+        assert_eq!(claude_identity(&partner.id), Some((PARTNER.into(), "p@x.com".into())));
+        assert_eq!(claude_identity(&startup.id), None, "not verified yet");
+        // Claude Desktop now signed in as someone no slot holds: the old link goes.
+        std::fs::write(Path::new(&desk.dir).join("config.json"), r#"{"lastKnownAccountUuid":"someone-else"}"#).unwrap();
+        sweep(&accounts, false);
+        with_store(|s| assert_eq!(s.linked.get(&desk.id), None));
+        with_store(|s| {
+            for a in &accounts {
+                s.usage.remove(&a.id);
+                s.expired.remove(&a.id);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
