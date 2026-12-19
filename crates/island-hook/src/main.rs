@@ -99,6 +99,11 @@ fn clean_event(arg: Option<String>) -> Option<String> {
     arg.filter(|e| !e.is_empty() && e.len() <= 64 && e.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// A session Claude Desktop started (its Code tab), by Claude Code's entry point.
+fn from_desktop(entrypoint: Option<&str>) -> bool {
+    entrypoint.is_some_and(|e| e.trim().starts_with("claude-desktop"))
+}
+
 fn main() {
     let Some(event) = clean_event(std::env::args().nth(1)) else { return };
     let mut body = Vec::new();
@@ -106,8 +111,15 @@ fn main() {
         return;
     }
     let Some(token) = token() else { return };
-    let dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
-    let body = with_config_dir(&body, &dir);
+    // Claude Desktop's Code tab signs in on its own (Desktop's login), not
+    // with a terminal slot: without CLAUDE_CONFIG_DIR it looked like the
+    // default slot was in use (19 Dec 2026, the owner: "kenapa masih di
+    // partner"). Its sessions say nothing about Claude Code's accounts.
+    let body = if from_desktop(std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref()) {
+        body
+    } else {
+        with_config_dir(&body, &std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default())
+    };
     let asks = event == "PermissionRequest";
     let answer = post(&event, &body, &token, if asks { DECISION } else { QUICK });
     if asks {
@@ -136,6 +148,13 @@ mod tests {
             Some(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{"questions":[],"answers":{"Which?":"A"}}}}}"#)
         );
         assert_eq!(decision_json("input:not json"), None);
+    }
+
+    #[test]
+    fn desktop_sessions_are_told_apart() {
+        assert!(from_desktop(Some("claude-desktop")));
+        assert!(!from_desktop(Some("cli")));
+        assert!(!from_desktop(None));
     }
 
     #[test]
