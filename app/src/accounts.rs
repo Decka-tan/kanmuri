@@ -590,6 +590,9 @@ pub fn switch(id: &str) -> Result<String, String> {
             let target_dir = account_dir(&acc, id);
             let current_dir = current.as_ref().and_then(|c| c.get("id").and_then(|x| x.as_str()).map(|cid| account_dir(c, cid)));
             let last_exe = desktop::quit()?;
+            // Claude lists its chats when it starts: every account's chats
+            // in every account first, while it is closed.
+            sync_desktop_chats(true);
             let sup = desktop::support();
             let from_uuid = desktop::account_uuid(&sup.join("config.json"));
             desktop::swap(current_dir.as_deref(), &target_dir, &sup, &root())?;
@@ -1593,6 +1596,42 @@ mod tests {
 pub enum ChatHome {
     Code(PathBuf),
     Desktop { sessions: PathBuf, uuid: String },
+}
+
+/// Claude Desktop's chats synced between all its accounts here
+/// (`chats::sync_desktop`). `closed`: Claude Desktop isn't running (a switch
+/// has just quit it), so the account it was running as may be written too.
+/// Blocking (hundreds of small files): off the UI thread.
+pub fn sync_desktop_chats(closed: bool) -> crate::chats::SyncReport {
+    // One at a time (start, the Accounts tab and a switch can overlap).
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if demo() {
+        return Default::default();
+    }
+    let Some(state) = read_json(&state_path()) else { return Default::default() };
+    let ids: Vec<String> = state
+        .get("accounts")
+        .and_then(|l| l.as_array())
+        .map(|l| l.iter().filter(|a| a.get("service").and_then(|x| x.as_str()) == Some("desktop")).filter_map(|a| a.get("id")?.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let mut uuids: Vec<String> = Vec::new();
+    let mut sessions = None;
+    for id in &ids {
+        if let Some(ChatHome::Desktop { sessions: s, uuid }) = chat_home(id) {
+            if !uuids.contains(&uuid) {
+                uuids.push(uuid);
+            }
+            sessions = Some(s);
+        }
+    }
+    let Some(sessions) = sessions else { return Default::default() };
+    let keep = if closed { None } else { desktop::account_uuid(&desktop::support().join("config.json")) };
+    let r = crate::chats::sync_desktop(&sessions, &uuids, keep.as_deref(), &crate::store::data_dir().join("chat-sync.json"));
+    if r.added + r.updated > 0 {
+        crate::store::log(&format!("chats: Claude Desktop synced ({} added, {} updated)", r.added, r.updated));
+    }
+    r
 }
 
 pub fn chat_home(id: &str) -> Option<ChatHome> {

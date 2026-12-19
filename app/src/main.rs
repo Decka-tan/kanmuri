@@ -118,7 +118,7 @@ const ACCOUNT_CARD_PAD: f32 = 6.0;
 const ACCOUNT_CHIP_H: f32 = 24.0;
 const ACCOUNT_SPACING: f32 = 8.0;
 /// Under a chip: its limits as one row of rings ("32%" inside, the name and
-/// when it resets under each) and a note ("Open Claude Code to refresh"),
+/// when it resets under each) and a note ("Login ended · sign in again"),
 /// $USAGE_GAP apart (AccountBlock, UsageDonut).
 const USAGE_ROW_H: f32 = 60.0;
 const USAGE_NOTE_LINE_H: f32 = 13.0;
@@ -1477,6 +1477,9 @@ fn accounts_opened(ui: &Island) {
         usage::sweep(&accounts::load(), false);
         return;
     }
+    std::thread::spawn(|| {
+        accounts::sync_desktop_chats(false);
+    });
     let weak = ui.as_weak();
     usage::sweep_in_background(move || {
         let _ = slint::invoke_from_event_loop(move || {
@@ -4050,7 +4053,11 @@ fn fill_chats(win: &SettingsWindow) {
                 }
             }
             if rows.is_empty() && hidden > 0 && note.is_empty() {
-                note = format!("All {hidden} chats are already in {to_name}.");
+                note = if service == "desktop" {
+                    format!("All {hidden} chats are already in {to_name}. Claude Desktop chats sync by themselves.")
+                } else {
+                    format!("All {hidden} chats are already in {to_name}.")
+                };
             }
             if folders.is_empty() && note.is_empty() {
                 note = if service == "desktop" { "No Code-tab chats for this account yet (it needs to have signed in once).".into() } else { "No chats in this account yet.".into() };
@@ -4092,6 +4099,8 @@ fn load_chats(win: &SettingsWindow, id: String) {
     with_state(|s| s.chats_loading = true);
     let me = win.as_weak();
     std::thread::spawn(move || {
+        // Synced first, so the list shows only what auto-sync can't do.
+        accounts::sync_desktop_chats(false);
         let folders = accounts::chat_home(&id).map(|h| chats::list(&h)).unwrap_or_default();
         let _ = slint::invoke_from_event_loop(move || {
             with_state(|s| {
@@ -5564,6 +5573,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     refresh(&ui);
                 }
             });
+        });
+    }
+    // Claude Desktop's chats into every account, once at start (then on each
+    // switch and each time the Accounts tab opens; no timer).
+    if !snapshot_mode() {
+        std::thread::spawn(|| {
+            accounts::sync_desktop_chats(false);
         });
     }
     // A newly installed app gets a key from Windows: its banners follow too.

@@ -4,9 +4,12 @@
 //
 // - Claude Code: the plan from the account's `.credentials.json`; the usage
 //   from api.anthropic.com/api/oauth/usage with its OAuth token, only while
-//   the token is still valid. The token is never refreshed, written, logged
-//   or kept: an expired one shows the last usage kept with "open Claude Code
-//   to refresh". Only the usage (no token) is kept, in %APPDATA%\Kanmuri\usage.json.
+//   the token is still valid. An expired token is refreshed the way Claude
+//   Code does it (`refresh`); a login that can't be refreshed any more (signed
+//   out, refresh token past its own expiry, or refused) shows the last usage
+//   kept with "Login ended · sign in again", and is not asked again until the
+//   slot signs in anew. Only the usage (no token) is kept, in
+//   %APPDATA%\Kanmuri\usage.json.
 // - Claude Desktop: its tokens stay in Electron's storage, untouched. Its
 //   `config.json` names the account it last signed in with
 //   (`lastKnownAccountUuid`); the Claude Code account with the same uuid lends
@@ -78,6 +81,9 @@ struct Store {
     usage: HashMap<String, Usage>,
     /// Claude Code accounts whose token has run out.
     expired: HashMap<String, bool>,
+    /// Claude Code accounts whose login can't be refreshed: id → the refresh
+    /// token's fingerprint it was refused with (a new sign-in clears it).
+    dead: HashMap<String, u64>,
     /// Claude Desktop account id → the Claude Code account id of the same login.
     linked: HashMap<String, String>,
     /// When the network was last asked about an account (unix s).
@@ -139,6 +145,17 @@ pub struct View {
     pub note: String,
 }
 
+/// A Claude Code login as the island sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Login {
+    Valid,
+    /// The access token ran out; the next online sweep refreshes it.
+    Expired,
+    /// Signed out, or the refresh token ran out or was refused: only signing
+    /// in again (in a terminal: `claude` then /login) brings the numbers back.
+    Ended,
+}
+
 /// What to show under an account's chip.
 pub fn view(acc: &Account) -> View {
     if demo() {
@@ -149,19 +166,29 @@ pub fn view(acc: &Account) -> View {
     with_store(|s| {
         let id = if acc.service == "desktop" { s.linked.get(&acc.id).cloned().unwrap_or_default() } else { acc.id.clone() };
         let Some(u) = s.usage.get(&id) else { return View::default() };
-        let expired = s.expired.get(&id).copied().unwrap_or(false);
+        let login = if s.dead.contains_key(&id) {
+            Login::Ended
+        } else if s.expired.get(&id).copied().unwrap_or(false) {
+            Login::Expired
+        } else {
+            Login::Valid
+        };
         let codex = acc.service == "codex";
-        make_view(u, expired, codex, now, offset)
+        make_view(u, login, codex, now, offset)
     })
 }
 
-fn make_view(u: &Usage, expired: bool, codex: bool, now: i64, offset: i64) -> View {
+fn make_view(u: &Usage, login: Login, codex: bool, now: i64, offset: i64) -> View {
     let rows = u.windows.iter().take(WINDOWS_MAX).map(|w| row(w, now, offset)).collect::<Vec<_>>();
     // No "Updated 18 min ago" (7 Dec 2026, the owner: "updated nya gausah").
     let mut note = String::new();
-    if expired && !codex {
-        let hint = if u.windows.is_empty() { "Open Claude Code to see usage" } else { "Open Claude Code to refresh" };
-        note = if note.is_empty() { hint.to_string() } else { format!("{note}\n{hint}") };
+    // Not "Open Claude Code to refresh" (19 Dec 2026, the owner, from inside
+    // Claude Code: "claude code lah ini"): Claude Desktop's Code tab signs in
+    // on its own and never touches these terminal logins.
+    if login == Login::Ended && !codex {
+        note = "Login ended · sign in again".to_string();
+    } else if login == Login::Expired && !codex {
+        note = "Refreshing on next check".to_string();
     } else if !codex && u.retry_after > now && u.windows.is_empty() {
         let wait = wait_label(u.retry_after - now);
         let hint = format!("Rate limited · retry in {wait}");
@@ -474,6 +501,18 @@ struct Creds {
     plan: String,
     token: String,
     expired: bool,
+    /// No access token, no refresh token, or the refresh token past its own
+    /// `refreshTokenExpiresAt` (Claude Code writes `loginEnded` then).
+    ended: bool,
+    /// Fingerprint of the refresh token (never the token itself).
+    refresh_fp: u64,
+}
+
+fn fingerprint(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 fn read_creds(dir: &Path, now: i64) -> Option<Creds> {
@@ -482,20 +521,36 @@ fn read_creds(dir: &Path, now: i64) -> Option<Creds> {
     let o = v.get("claudeAiOauth")?;
     let s = |k: &str| o.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let expires_ms = o.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
-    Some(Creds { plan: claude_plan(&s("rateLimitTier"), &s("subscriptionType")), token: s("accessToken"), expired: expires_ms / 1000 <= now + 30 })
+    let refresh_ms = o.get("refreshTokenExpiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
+    let (token, rt) = (s("accessToken"), s("refreshToken"));
+    let expired = token.is_empty() || expires_ms / 1000 <= now + 30;
+    let ended = token.is_empty() && rt.is_empty() || expired && (rt.is_empty() || (refresh_ms > 0 && refresh_ms / 1000 <= now));
+    Some(Creds { plan: claude_plan(&s("rateLimitTier"), &s("subscriptionType")), token, expired, ended, refresh_fp: fingerprint(&rt) })
 }
 
 /// Claude Code's own OAuth client and token endpoint: the refresh it does itself.
+/// Claude Code 2.x moved it to platform.claude.com (its `TOKEN_URL`, read from
+/// claude.exe 19 Dec 2026); console.anthropic.com answered every refresh with
+/// HTTP 400 from 15 Dec 2026.
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
+const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 
 /// An expired token made fresh the way Claude Code does it, and written back
 /// to the same `.credentials.json` (new access and refresh token, expiry),
 /// so `claude` keeps working with what it finds there. The owner asked for
 /// this on 18 Nov 2026: Claude Code inside Claude Desktop never refreshes the
 /// terminal's token, so usage never showed. The file is replaced atomically;
-/// tokens never reach a log. Returns the new access token.
-fn refresh(dir: &Path) -> Option<String> {
+/// tokens never reach a log. Returns the new access token; `Err(true)` when
+/// the server refused the refresh token itself (HTTP 400/401: the login ended).
+fn refresh(dir: &Path) -> Result<String, bool> {
+    match refresh_io(dir) {
+        Some(Ok(t)) => Ok(t),
+        Some(Err(ended)) => Err(ended.unwrap_or(false)),
+        None => Err(false),
+    }
+}
+
+fn refresh_io(dir: &Path) -> Option<Result<String, Option<bool>>> {
     let path = dir.join(".credentials.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     let refresh_token = v.get("claudeAiOauth")?.get("refreshToken")?.as_str()?.to_string();
@@ -507,9 +562,12 @@ fn refresh(dir: &Path) -> Option<String> {
         .into();
     let body = serde_json::json!({ "grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": CLIENT_ID });
     let mut r = agent.post(TOKEN_URL).header("Content-Type", "application/json").send(body.to_string()).ok()?;
-    if !(200..300).contains(&r.status().as_u16()) {
-        crate::store::log(&format!("usage: token refresh refused (HTTP {})", r.status().as_u16()));
-        return None;
+    let status = r.status().as_u16();
+    if !(200..300).contains(&status) {
+        // The error code only ("invalid_grant"), never the body as a whole.
+        let code = r.body_mut().with_config().limit(16 * 1024).read_to_string().ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+        crate::store::log(&format!("usage: token refresh refused (HTTP {status} {code})"));
+        return Some(Err(Some(status == 400 || status == 401)));
     }
     let answer: Value = serde_json::from_str(&r.body_mut().with_config().limit(64 * 1024).read_to_string().ok()?).ok()?;
     let access = answer.get("access_token")?.as_str()?.to_string();
@@ -524,7 +582,7 @@ fn refresh(dir: &Path) -> Option<String> {
     std::fs::write(&tmp, serde_json::to_vec(&v).ok()?).ok()?;
     std::fs::rename(&tmp, &path).ok()?;
     crate::store::log("usage: refreshed a Claude Code token");
-    Some(access)
+    Some(Ok(access))
 }
 
 #[derive(Debug, PartialEq)]
@@ -701,6 +759,13 @@ pub fn sweep(accounts: &[Account], online: bool) {
                 };
                 let (mut due, mut usage, profile_asked) = with_store(|s| {
                     s.expired.insert(a.id.clone(), c.expired);
+                    // A new sign-in (another refresh token) lifts an earlier refusal.
+                    if s.dead.get(&a.id).is_some_and(|fp| *fp != c.refresh_fp) {
+                        s.dead.remove(&a.id);
+                    }
+                    if c.ended {
+                        s.dead.insert(a.id.clone(), c.refresh_fp);
+                    }
                     let u = s.usage.get(&a.id).cloned().unwrap_or_default();
                     let asked = s.asked.get(&a.id).copied().unwrap_or(0);
                     let pasked = s.profile_asked.get(&a.id).copied().unwrap_or(0);
@@ -725,11 +790,19 @@ pub fn sweep(accounts: &[Account], online: bool) {
                 let want_profile = online && (due || !usage.profile_verified || suspect) && now - profile_asked >= FETCH_EVERY_S;
                 // Expired: made fresh first (Claude Desktop's Claude Code never does it).
                 let mut c = c;
-                if online && (due || want_profile) && c.expired {
-                    if let Some(t) = refresh(&dir) {
-                        c.token = t;
-                        c.expired = false;
-                        with_store(|s| s.expired.insert(a.id.clone(), false));
+                let dead = with_store(|s| s.dead.contains_key(&a.id));
+                if online && (due || want_profile) && c.expired && !dead {
+                    match refresh(&dir) {
+                        Ok(t) => {
+                            c.token = t;
+                            c.expired = false;
+                            with_store(|s| s.expired.insert(a.id.clone(), false));
+                        }
+                        // Refused: not asked again every five minutes (it was, 15–19 Dec 2026).
+                        Err(true) => {
+                            with_store(|s| s.dead.insert(a.id.clone(), c.refresh_fp));
+                        }
+                        Err(false) => {}
                     }
                 }
                 if want_profile && !c.expired && !c.token.is_empty() {
@@ -858,7 +931,7 @@ fn demo_view(id: &str) -> View {
         "antigravity-decka-example-com" => (Usage { windows: vec![w("5-hour", 82.0, 1), w("Week · Gemini", 64.0, 60), w("Week · Claude/GPT", 12.0, 60)], updated: now, ..Usage::default() }, false),
         _ => return View::default(),
     };
-    make_view(&u, expired, id.starts_with("codex"), now, offset)
+    make_view(&u, if expired { Login::Ended } else { Login::Valid }, id.starts_with("codex"), now, offset)
 }
 
 #[cfg(test)]
@@ -923,18 +996,45 @@ mod tests {
     }
 
     #[test]
+    fn a_login_past_its_refresh_token_has_ended() {
+        let root = std::env::temp_dir().join(format!("kanmuri-creds-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let w = |j: &str| std::fs::write(root.join(".credentials.json"), j).unwrap();
+        let now = 1_000_000;
+        // Valid.
+        w(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":2000000000,"subscriptionType":"max"}}"#);
+        let c = read_creds(&root, now).unwrap();
+        assert!(!c.expired && !c.ended);
+        // Expired, refresh token still good (or without its own expiry): refreshable.
+        w(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1000,"refreshTokenExpiresAt":2000000000}}"#);
+        let c = read_creds(&root, now).unwrap();
+        assert!(c.expired && !c.ended);
+        w(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1000}}"#);
+        assert!(!read_creds(&root, now).unwrap().ended);
+        // Expired and the refresh token past its expiry (the Startup slot, 19 Dec 2026).
+        w(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1000,"refreshTokenExpiresAt":5000}}"#);
+        assert!(read_creds(&root, now).unwrap().ended);
+        // Signed out by Claude Code: both tokens blank, `loginEnded` (the Partner slot).
+        w(r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,"loginEnded":"time_limit","subscriptionType":"max"}}"#);
+        let c = read_creds(&root, now).unwrap();
+        assert!(c.expired && c.ended);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stale_and_expired_notes() {
         let u = Usage { plan: "Max 20x".into(), windows: vec![Window { label: "5-hour".into(), used: 32.4, resets_at: Some(10_000) }], updated: 1000, ..Usage::default() };
-        let v = make_view(&u, false, false, 1000 + 60, 0);
+        let v = make_view(&u, Login::Valid, false, 1000 + 60, 0);
         assert_eq!(v.note, "");
         assert_eq!(v.rows[0].used_text, "32% used");
-        let v = make_view(&u, true, false, 1000 + 18 * 60, 0);
-        assert_eq!(v.note, "Open Claude Code to refresh");
-        let v = make_view(&u, false, false, 20_000, 0);
+        let v = make_view(&u, Login::Ended, false, 1000 + 18 * 60, 0);
+        assert_eq!(v.note, "Login ended · sign in again");
+        assert_eq!(make_view(&u, Login::Expired, false, 1000, 0).note, "Refreshing on next check");
+        let v = make_view(&u, Login::Valid, false, 20_000, 0);
         assert_eq!(v.rows[0].used, 0.0, "past the reset");
         assert_eq!(v.rows[0].resets, "reset");
         let none = Usage { plan: "Max 5x".into(), windows: vec![], updated: 0, ..Usage::default() };
-        assert_eq!(make_view(&none, true, false, 1, 0).note, "Open Claude Code to see usage");
+        assert_eq!(make_view(&none, Login::Ended, false, 1, 0).note, "Login ended · sign in again");
     }
 
     const PARTNER: &str = "cb724de4-5fcb-48f3-89dd-e9198871310a";
@@ -1072,6 +1172,7 @@ mod tests {
             for a in &accounts {
                 s.usage.remove(&a.id);
                 s.expired.remove(&a.id);
+                s.dead.remove(&a.id);
             }
         });
         let _ = std::fs::remove_dir_all(&root);
@@ -1080,11 +1181,11 @@ mod tests {
     #[test]
     fn rate_limited_empty_shows_retry_note() {
         let u = Usage { plan: "Max 20x".into(), retry_after: 1000 + 45 * 60, ..Usage::default() };
-        let v = make_view(&u, false, false, 1000, 0);
+        let v = make_view(&u, Login::Valid, false, 1000, 0);
         assert_eq!(v.note, "Rate limited · retry in 45 min");
         // Once cached windows exist, the bars stay shown without the empty-state rate-limit note.
         let u2 = Usage { windows: win(), updated: 1000, ..u };
-        assert_eq!(make_view(&u2, false, false, 1000 + 60, 0).note, "");
+        assert_eq!(make_view(&u2, Login::Valid, false, 1000 + 60, 0).note, "");
     }
 
     #[test]

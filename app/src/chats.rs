@@ -5,7 +5,9 @@
 // folder) keep their project folder so `claude --resume` finds them there;
 // Claude Desktop Code-tab chats (claude-code-sessions\<uuid>\<org>\local_*.json)
 // go into the other account's newest org folder. A chat the other account
-// already has is never overwritten. Read from files on this PC only.
+// already has is never overwritten by a copy picked here. Claude Desktop's
+// chats also sync by themselves between its accounts (`sync_desktop`). Read
+// from files on this PC only.
 
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
@@ -304,6 +306,130 @@ pub fn copy(ids: &[String], from: &ChatHome, to: &ChatHome) -> Result<(usize, us
     Ok((copied, skipped))
 }
 
+/// What one auto-sync did.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncReport {
+    /// Chats put into an account that didn't have them.
+    pub added: usize,
+    /// Chats brought up to date from a newer copy in another account.
+    pub updated: usize,
+}
+
+/// Claude Desktop Code-tab chats kept the same in every account, by itself
+/// (19 Dec 2026, the owner: "tolong bikin supaya auto sync"). `uuids` are the
+/// accounts (`claude-code-sessions\<uuid>`) that take part; a chat is one
+/// `local_*.json` file name. For each chat:
+/// - an account that lacks it gets a copy (into its newest org folder), unless
+///   it had the chat at the last sync: then it was deleted there on purpose,
+///   and stays deleted;
+/// - an account with an older copy gets the newest one (only the chat's list
+///   entry is in that file; its transcript is shared), except in `keep`, the
+///   account Claude Desktop is running as, whose files it may rewrite itself.
+///
+/// `ledger` remembers which accounts had which chat, with nothing else in it.
+/// Copies keep the file's time, so a synced pair is equal and stays put.
+pub fn sync_desktop(sessions: &Path, uuids: &[String], keep: Option<&str>, ledger: &Path) -> SyncReport {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut report = SyncReport::default();
+    if uuids.len() < 2 {
+        return report;
+    }
+    let mut seen: BTreeMap<String, BTreeSet<String>> = std::fs::read(ledger).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // Per account: its newest org folder, and its chats (file name → path).
+    let mut org: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    let mut have: BTreeMap<&str, BTreeMap<String, PathBuf>> = BTreeMap::new();
+    for u in uuids {
+        let mut files = BTreeMap::new();
+        let mut best: Option<(u64, PathBuf)> = None;
+        for o in ls(&sessions.join(u)).into_iter().filter(|p| p.is_dir()) {
+            let mut newest = 0;
+            for f in ls(&o) {
+                let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if n.starts_with("local_") && n.ends_with(".json") {
+                    newest = newest.max(mtime(&f));
+                    files.entry(n).or_insert(f);
+                }
+            }
+            if best.as_ref().is_none_or(|b| newest > b.0) {
+                best = Some((newest, o));
+            }
+        }
+        if let Some((_, o)) = best {
+            org.insert(u, o);
+        }
+        have.insert(u, files);
+    }
+    let names: BTreeSet<String> = have.values().flat_map(|m| m.keys().cloned()).collect();
+    for name in &names {
+        let Some((src_u, src)) = uuids.iter().filter_map(|u| have[u.as_str()].get(name).map(|p| (u.as_str(), p.clone()))).max_by_key(|(_, p)| mtime(p)) else { continue };
+        let src_t = mtime(&src);
+        let was = seen.get(name).cloned().unwrap_or_default();
+        for u in uuids.iter().map(String::as_str).filter(|u| *u != src_u) {
+            match have[u].get(name) {
+                None => {
+                    if was.contains(u) {
+                        continue; // deleted in this account: left deleted
+                    }
+                    let Some(o) = org.get(u) else { continue };
+                    if copy_over(&src, &o.join(name)) {
+                        report.added += 1;
+                    }
+                }
+                Some(dest) => {
+                    if keep == Some(u) || mtime(dest) >= src_t {
+                        continue;
+                    }
+                    if copy_over(&src, dest) {
+                        report.updated += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Who has had what: an account keeps its mark after deleting a chat, so
+    // the next sync leaves it deleted; a chat gone from every account leaves.
+    let before = std::mem::take(&mut seen);
+    for u in uuids {
+        for f in ls(org.get(u.as_str()).map(PathBuf::as_path).unwrap_or(Path::new(""))).into_iter().chain(have[u.as_str()].values().cloned()) {
+            if let Some(n) = f.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if n.starts_with("local_") && n.ends_with(".json") && f.exists() {
+                    seen.entry(n).or_default().insert(u.clone());
+                }
+            }
+        }
+    }
+    for (name, had) in before {
+        if let Some(now) = seen.get_mut(&name) {
+            now.extend(had);
+        }
+    }
+    if let Ok(b) = serde_json::to_vec(&seen) {
+        let tmp = ledger.with_extension("json.tmp");
+        if std::fs::write(&tmp, b).is_ok() {
+            let _ = std::fs::rename(&tmp, ledger);
+        }
+    }
+    report
+}
+
+/// `src` copied onto `dest` through a temporary file beside it (Claude never
+/// reads half a file), keeping `src`'s time.
+fn copy_over(src: &Path, dest: &Path) -> bool {
+    let tmp = dest.with_extension("json.kanmuri-tmp");
+    if std::fs::copy(src, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if let Ok(t) = std::fs::metadata(src).and_then(|m| m.modified()) {
+        let _ = std::fs::File::options().write(true).open(&tmp).and_then(|f| f.set_modified(t));
+    }
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +460,51 @@ mod tests {
         let (c2, s2) = copy(&[outside.to_string_lossy().into_owned()], &ChatHome::Code(a), &ChatHome::Code(b)).unwrap();
         assert_eq!((c2, s2), (0, 1));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn desktop_chats_sync_both_ways_and_respect_deletes() {
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("kanmuri-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let s = root.join("claude-code-sessions");
+        let (a, b) = (s.join("A").join("orgA"), s.join("B").join("orgB"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let ledger = root.join("chat-sync.json");
+        let ids = vec!["A".to_string(), "B".to_string()];
+        let at = |p: &Path, secs: u64| std::fs::File::options().write(true).open(p).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        std::fs::write(a.join("local_1.json"), r#"{"title":"one"}"#).unwrap();
+        std::fs::write(b.join("local_2.json"), r#"{"title":"two"}"#).unwrap();
+        std::fs::write(a.join("scheduled-tasks.json"), "{}").unwrap();
+        at(&a.join("local_1.json"), 1_000);
+        at(&b.join("local_2.json"), 2_000);
+        let r = sync_desktop(&s, &ids, None, &ledger);
+        assert_eq!(r, SyncReport { added: 2, updated: 0 });
+        assert!(b.join("local_1.json").exists() && a.join("local_2.json").exists());
+        assert!(!b.join("scheduled-tasks.json").exists(), "only chats");
+        assert_eq!(mtime(&b.join("local_1.json")), 1_000_000, "the copy keeps the time");
+        // Nothing to do the second time.
+        assert_eq!(sync_desktop(&s, &ids, None, &ledger), SyncReport::default());
+        // A newer copy in B wins in A ...
+        std::fs::write(b.join("local_1.json"), r#"{"title":"one, renamed"}"#).unwrap();
+        at(&b.join("local_1.json"), 3_000);
+        assert_eq!(sync_desktop(&s, &ids, None, &ledger), SyncReport { added: 0, updated: 1 });
+        assert_eq!(std::fs::read_to_string(a.join("local_1.json")).unwrap(), r#"{"title":"one, renamed"}"#);
+        // ... but never over the account Claude is running as.
+        std::fs::write(b.join("local_1.json"), r#"{"title":"three"}"#).unwrap();
+        at(&b.join("local_1.json"), 4_000);
+        assert_eq!(sync_desktop(&s, &ids, Some("A"), &ledger), SyncReport::default());
+        assert_eq!(std::fs::read_to_string(a.join("local_1.json")).unwrap(), r#"{"title":"one, renamed"}"#);
+        // Deleted in A: stays deleted, B keeps its copy.
+        std::fs::remove_file(a.join("local_2.json")).unwrap();
+        sync_desktop(&s, &ids, None, &ledger);
+        assert!(!a.join("local_2.json").exists() && b.join("local_2.json").exists());
+        // A new chat after that still goes across.
+        std::fs::write(a.join("local_4.json"), "{}").unwrap();
+        assert_eq!(sync_desktop(&s, &ids, None, &ledger).added, 1);
+        assert!(b.join("local_4.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
