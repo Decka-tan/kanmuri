@@ -1238,6 +1238,10 @@ fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[S
     // A switch is done once saved (`switched`), even before a session runs on it.
     let pending = if switched.iter().any(|a| a.id == pending && a.active) { "" } else { pending };
     let list = accounts::with_claude_in_use(switched, claude_in_use);
+    // Two slots signed in as one account (19 Dec 2026: a /login in a terminal
+    // still on the old CLAUDE_CONFIG_DIR landed in Partner's slot): the card
+    // says so, as Settings > Accounts does.
+    let same: std::collections::HashMap<String, String> = accounts::managed().into_iter().filter(|m| !m.warning.is_empty()).map(|m| (m.id, m.warning)).collect();
     let mut groups: Vec<AccountGroup> = Vec::new();
     let mut tallest = 0.0f32;
     for (service, title) in accounts::SERVICES.iter().filter(|(s, _)| !hidden.iter().any(|h| h == s)) {
@@ -1246,7 +1250,10 @@ fn set_accounts(ui: &Island, pending: &str, hint: &(String, String), hidden: &[S
             .iter()
             .filter(|a| a.service == *service)
             .map(|a| {
-                let v = usage::view(a);
+                let mut v = usage::view(a);
+                if let Some(w) = same.get(&a.id) {
+                    v.note = if v.note.is_empty() { w.clone() } else { format!("{w}\n{}", v.note) };
+                }
                 let note_lines = if v.note.is_empty() { 0 } else { v.note.lines().count() };
                 h += ACCOUNT_SPACING
                     + 2.0 * ACCOUNT_CARD_PAD
