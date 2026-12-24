@@ -1,8 +1,11 @@
 // The Notifications module: Windows notifications of the allowed apps, shown
 // in the island and kept in a short history. Read with UserNotificationListener.
 // An unpackaged app gets no "new notification" event, so a thread looks every
-// POLL at the notification database's files (two stats) and reads the list
-// only when they changed, or once a minute: the one poll in the app, as in v1.
+// POLL at the notification database's files (two stats) and, when they changed,
+// at the newest toast's id: the one poll in the app, as in v1. The list is read
+// only when that id went up. Reading it makes Windows rewrite the database for
+// seconds, so "the files changed" alone set off the next read and never stopped
+// (24 Dec 2026: 29 MB/s, 1.1 TB in a day).
 // A click brings the app forward; a packaged app (WhatsApp) gets the toast's
 // own launch arguments, so it opens the chat.
 
@@ -96,6 +99,21 @@ fn fingerprint(db: &Option<PathBuf>) -> Option<[(u64, u128); 2]> {
     let mut wal = db.clone().into_os_string();
     wal.push("-wal");
     Some([stat(wal.into())?, stat(db.clone())?])
+}
+
+/// The newest toast's id in the database (0 = none), None when it can't be read.
+fn newest_toast() -> Option<u64> {
+    let sql = c"SELECT COALESCE(MAX(Id), 0) FROM Notification WHERE Type IN ('toast', 'toastCondensed')";
+    String::from_utf8(db_first(sql, None)?).ok()?.parse().ok()
+}
+
+/// Whether to read the list, given the newest toast's id now. A lower id (the
+/// newest was dismissed) is only remembered. Without an id: once a HEARTBEAT.
+fn should_read(last: &mut u64, newest: Option<u64>, since_read: Duration) -> bool {
+    match newest {
+        Some(id) => std::mem::replace(last, id) < id,
+        None => since_read >= HEARTBEAT,
+    }
 }
 
 fn toasts(listener: &UserNotificationListener) -> windows::core::Result<Vec<UserNotification>> {
@@ -390,6 +408,10 @@ fn run(stop: &AtomicBool, allowed_now: impl Fn() -> Vec<String>, sink: impl Fn(N
     }
     ACCESS.store(true, Ordering::Relaxed);
     ready();
+    // Before the first read: one that arrives during it is then read again.
+    let db = database();
+    let mut last = fingerprint(&db);
+    let mut last_id = newest_toast().unwrap_or(0);
     let first = toasts(&listener).unwrap_or_default();
     for n in &first {
         if let Some(x) = read(n) {
@@ -397,8 +419,6 @@ fn run(stop: &AtomicBool, allowed_now: impl Fn() -> Vec<String>, sink: impl Fn(N
         }
     }
     let mut seen: HashSet<u32> = first.iter().filter_map(|n| n.Id().ok()).collect();
-    let db = database();
-    let mut last = fingerprint(&db);
     let mut read_at = Instant::now();
     crate::store::log(&format!("notifications: watching ({} there at start)", seen.len()));
     while !stop.load(Ordering::Relaxed) {
@@ -407,10 +427,16 @@ fn run(stop: &AtomicBool, allowed_now: impl Fn() -> Vec<String>, sink: impl Fn(N
             break;
         }
         let now = fingerprint(&db);
-        if now == last && now.is_some() && read_at.elapsed() < HEARTBEAT {
+        if now == last && now.is_some() {
             continue;
         }
-        last = now;
+        let newest = newest_toast();
+        if newest.is_some() {
+            last = now;
+        }
+        if !should_read(&mut last_id, newest, read_at.elapsed()) {
+            continue;
+        }
         read_at = Instant::now();
         let Ok(list) = toasts(&listener) else { continue };
         let ids: HashSet<u32> = list.iter().filter_map(|n| n.Id().ok()).collect();
@@ -444,9 +470,16 @@ pub fn launch_of(payload: &str) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
-/// The launch arguments of toast `id`, from the notification database, read
-/// with the SQLite Windows ships (winsqlite3.dll). Only on a click.
+/// The launch arguments of toast `id`, from the notification database. Only on a click.
 fn toast_launch(id: u32) -> Option<String> {
+    let payload = db_first(c"SELECT Payload FROM Notification WHERE Id = ?1 AND Type = 'toast'", Some(id))?;
+    launch_of(&String::from_utf8_lossy(&payload))
+}
+
+/// The first column of the first row of `sql` on the notification database
+/// (?1 = `id`), as bytes; opened read-only with the SQLite Windows ships
+/// (winsqlite3.dll).
+fn db_first(sql: &std::ffi::CStr, id: Option<u32>) -> Option<Vec<u8>> {
     use std::ffi::{c_char, c_int, c_void, CString};
     type Open = unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
     type Prepare = unsafe extern "system" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
@@ -473,21 +506,20 @@ fn toast_launch(id: u32) -> Option<String> {
             close(db);
             return None;
         }
-        let sql = c"SELECT Payload FROM Notification WHERE Id = ?1 AND Type = 'toast'";
         let mut stmt: *mut c_void = std::ptr::null_mut();
-        let mut payload = None;
+        let mut value = None;
         if prepare(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 {
             // 100 = SQLITE_ROW
-            if bind(stmt, 1, id as i64) == 0 && step(stmt) == 100 {
+            if id.map_or(0, |id| bind(stmt, 1, id as i64)) == 0 && step(stmt) == 100 {
                 let (data, len) = (blob(stmt, 0), bytes(stmt, 0));
                 if !data.is_null() && len > 0 {
-                    payload = Some(std::slice::from_raw_parts(data, len as usize).to_vec());
+                    value = Some(std::slice::from_raw_parts(data, len as usize).to_vec());
                 }
             }
             finalize(stmt);
         }
         close(db);
-        launch_of(&String::from_utf8_lossy(&payload?))
+        value
     }
 }
 
@@ -562,6 +594,26 @@ mod tests {
         assert!(!allowed(&all_but, "Discord", "com.squirrel.Discord.Discord"), "switched off");
         assert!(allowed(&all_but, "Discord PTB", "x"), "only that app, by its whole name");
         assert!(allowed(&all_but, "WhatsApp", "x"));
+    }
+
+    #[test]
+    fn the_list_is_read_only_for_a_newer_toast() {
+        let now = Duration::ZERO;
+        let mut last = 10;
+        assert!(!should_read(&mut last, Some(10), HEARTBEAT * 9), "the database changed, no new toast: never");
+        assert!(should_read(&mut last, Some(11), now));
+        assert!(!should_read(&mut last, Some(11), now), "once per toast");
+        assert!(!should_read(&mut last, Some(8), now), "the newest was dismissed");
+        assert!(should_read(&mut last, Some(12), now), "and the next one still counts");
+        assert!(!should_read(&mut last, None, now), "no id: not on every change");
+        assert!(should_read(&mut last, None, HEARTBEAT), "but once a heartbeat");
+    }
+
+    /// Needs a desktop session: the real database, read-only.
+    #[test]
+    #[ignore]
+    fn the_newest_toast_of_this_pc() {
+        assert!(newest_toast().is_some());
     }
 
     #[test]
